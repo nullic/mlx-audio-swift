@@ -414,13 +414,12 @@ public final class MoonshineModel: Module, STTGenerationModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters
     ) -> AsyncThrowingStream<STTGeneration, Error> {
-        AsyncThrowingStream { continuation in
+        makeSTTStream { [self] continuation in
             let output = self.generate(audio: audio, generationParameters: generationParameters)
             if !output.text.isEmpty {
                 continuation.yield(.token(output.text))
             }
             continuation.yield(.result(output))
-            continuation.finish()
         }
     }
 
@@ -458,7 +457,10 @@ public final class MoonshineModel: Module, STTGenerationModel {
         return sanitized
     }
 
-    public static func fromPretrained(_ modelName: String) async throws -> MoonshineModel {
+    public static func fromPretrained(
+        _ modelName: String,
+        cache: HubCache = .default
+    ) async throws -> MoonshineModel {
         let expanded = (modelName as NSString).expandingTildeInPath
         if FileManager.default.fileExists(atPath: expanded) {
             return try await fromModelDirectory(URL(fileURLWithPath: expanded))
@@ -475,7 +477,8 @@ public final class MoonshineModel: Module, STTGenerationModel {
             repoID: repoID,
             requiredExtension: "safetensors",
             additionalMatchingPatterns: ["*.json", "tokenizer.*"],
-            hfToken: hfToken
+            hfToken: hfToken,
+            cache: cache
         )
         return try await fromModelDirectory(modelDir)
     }

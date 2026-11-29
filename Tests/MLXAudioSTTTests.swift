@@ -51,7 +51,7 @@ import Foundation
 import Testing
 import MLX
 import MLXNN
-import MLXLMCommon
+import Tokenizers
 
 @testable import MLXAudioCore
 @testable import MLXAudioSTT
@@ -348,6 +348,34 @@ struct GLMASRModuleSetupTests {
 
         #expect(boa.shape == [1, llamaConfig.hiddenSize])
         #expect(eoa.shape == [1, llamaConfig.hiddenSize])
+    }
+
+    @Test func longAudioChunksFitTheEncoderWindow() {
+        let whisperConfig = GLMASRWhisperConfig(dModel: 64, encoderAttentionHeads: 2, encoderFfnDim: 128, encoderLayers: 1)
+        let llamaConfig = LlamaConfig(vocabSize: 32, hiddenSize: 64, intermediateSize: 128, numHiddenLayers: 1,
+                                      numAttentionHeads: 2, numKeyValueHeads: 1)
+        let model = GLMASRModel(config: GLMASRModelConfig(whisperConfig: whisperConfig, lmConfig: llamaConfig))
+        #expect(model.maxChunkDuration == 30)
+
+        let sampleRate = 16000
+        var samples = (0..<(70 * sampleRate)).map { Float(0.5 * sin(Double($0) * 2 * .pi * 220 / 16000)) }
+        for dip in [31, 62] {
+            for i in (dip * sampleRate)..<(dip * sampleRate + sampleRate / 5) { samples[i] = 0 }
+        }
+        let audio = MLXArray(samples)
+
+        let unbounded = splitAudioIntoChunks(audio, sampleRate: sampleRate, chunkDuration: 30)
+        #expect(Float(unbounded[0].0.dim(0)) / Float(sampleRate) > 30)
+
+        let chunks = model.audioChunks(audio, chunkDuration: 30) ?? []
+        #expect(chunks.count == 3)
+        #expect(chunks.allSatisfy { $0.end - $0.start <= model.maxChunkDuration })
+        #expect(chunks.first?.start == 0)
+        #expect(chunks.last?.end == 70)
+        #expect(chunks.map(\.audio).reduce(0) { $0 + $1.dim(0) } == 70 * sampleRate)
+
+        #expect(model.audioChunks(audio[..<(30 * sampleRate)], chunkDuration: 30) == nil)
+        #expect(model.audioChunks(MLXArray.zeros([3000, 128]), chunkDuration: 30) == nil)
     }
 
     // MARK: - STTOutput Tests
@@ -943,6 +971,31 @@ struct CanarySTTTests {
         #expect(config.decoder.numLayers == 3)
         #expect(config.decoder.numAttentionHeads == 8)
         #expect(config.supportedLanguages == ["en", "de"])
+    }
+
+    @Test func languageNamesResolveToPromptCodes() {
+        let config = Self.tinyConfig()
+        #expect(config.languageCode(for: "en") == "en")
+        #expect(config.languageCode(for: "English") == "en")
+        #expect(config.languageCode(for: "german") == "de")
+        #expect(config.languageCode(for: "en-US") == "en")
+        #expect(config.languageCode(for: "de_AT") == "de")
+        #expect(config.languageCode(for: "French") == "French")
+        #expect(config.languageCode(for: "xx") == "xx")
+    }
+
+    @Test func longAudioIsDecodedInChunks() {
+        let model = CanaryModel(config: Self.tinyConfig())
+        let audio = MLXRandom.normal([640_000]) * 0.1
+        func promptTokens(chunkDuration: Float) -> Int {
+            model.generate(
+                audio: audio,
+                generationParameters: STTGenerateParameters(
+                    maxTokens: 1, temperature: 0, chunkDuration: chunkDuration, minChunkDuration: 0.1)
+            ).promptTokens
+        }
+        let single = promptTokens(chunkDuration: 1200)
+        #expect(promptTokens(chunkDuration: 10) >= 3 * single)
     }
 
     @Test func tokenizerBuildsPromptFromTokensFile() throws {
@@ -1656,6 +1709,77 @@ struct Qwen3ASRModuleSetupTests {
         #expect(merged == "Chinese,English")
     }
 
+    final class ScriptedQwen3ASRModel: Qwen3ASRModel {
+        var replies: [[Int]] = []
+        var pending: [Int] = []
+
+        override func callAsFunction(
+            inputIds: MLXArray,
+            inputEmbeddings: MLXArray? = nil,
+            inputFeatures: MLXArray? = nil,
+            featureAttentionMask: MLXArray? = nil,
+            cache: [KVCache]? = nil
+        ) -> MLXArray {
+            if inputEmbeddings != nil {
+                pending = inputIds.asArray(Int32.self).contains(15) ? [] : replies.removeFirst()
+            }
+            let token = pending.isEmpty ? 151_645 : pending.removeFirst()
+            return MLXArray((0...151_645).map { Float($0 == token ? 1 : 0) }).reshaped([1, 1, -1])
+        }
+    }
+
+    @Test func qwen3ASRStreamDetectsLanguagePerChunk() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("qwen3-asr-tokenizer-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pieces = ["<unk>", "language ", "None", "English", "hello"]
+        let specials = ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<asr_text>"]
+        var vocabulary = Dictionary(uniqueKeysWithValues: pieces.enumerated().map { ($1, $0) })
+        var added: [[String: Any]] = []
+        for (index, token) in specials.enumerated() {
+            vocabulary[token] = 10 + index
+            added.append(["id": 10 + index, "content": token, "special": true])
+        }
+        try JSONSerialization.data(withJSONObject: [
+            "model": ["type": "BPE", "vocab": vocabulary, "merges": [], "unk_token": "<unk>"],
+            "added_tokens": added,
+        ]).write(to: directory.appendingPathComponent("tokenizer.json"))
+        try JSONSerialization.data(withJSONObject: ["tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>"])
+            .write(to: directory.appendingPathComponent("tokenizer_config.json"))
+
+        let model = ScriptedQwen3ASRModel(Qwen3ASRConfig(
+            audioConfig: Qwen3AudioEncoderConfig(
+                encoderLayers: 1, encoderAttentionHeads: 4, encoderFfnDim: 512, dModel: 256, outputDim: 128
+            ),
+            textConfig: Qwen3TextConfig(
+                vocabSize: 16, hiddenSize: 128, intermediateSize: 256, numHiddenLayers: 1,
+                numAttentionHeads: 4, numKeyValueHeads: 2, headDim: 32, tieWordEmbeddings: true
+            ),
+            audioTokenId: 14,
+            audioStartTokenId: 12,
+            audioEndTokenId: 13,
+            supportLanguages: ["English"]
+        ))
+        model.tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        model.replies = [[1, 2, 15], [1, 3, 15, 4], [1, 3, 15, 4]]
+
+        let audio = MLXArray.zeros([48_000])
+        #expect(splitAudioIntoChunks(audio, sampleRate: 16_000, chunkDuration: 1).count == 3)
+        var streamed = ""
+        var result: STTOutput?
+        for try await event in model.generateStream(audio: audio, chunkDuration: 1) {
+            switch event {
+            case .token(let token): streamed += token
+            case .result(let output): result = output
+            default: break
+            }
+        }
+
+        #expect(streamed == "hello hello")
+        #expect(result?.text == "hello hello")
+        #expect(result?.language == "None,English")
+    }
+
     @Test func qwen3ForcedAlignerModelConstruction() {
         let config = Qwen3ASRConfig(
             audioConfig: Qwen3AudioEncoderConfig(
@@ -1940,6 +2064,22 @@ struct MossTranscribeDiarizeModuleSetupTests {
 }
 
 struct CohereTranscribeModuleSetupTests {
+
+    @Test func encoderRunsInTheWeightsDtypeWithFloat32Features() throws {
+        let json = """
+        {"d_model": 16, "ff_expansion_factor": 2, "n_heads": 2, "conv_kernel_size": 3, "n_layers": 1,
+         "pos_emb_max_len": 64, "subsampling_conv_channels": 4, "subsampling_factor": 8, "feat_in": 16}
+        """
+        let config = try JSONDecoder().decode(CohereTranscribeAudioEncoderConfig.self, from: Data(json.utf8))
+        let encoder = ConformerEncoder(config)
+        encoder.train(false)
+        let fp16 = encoder.parameters().flattened().map { ($0.0, $0.1.asType(.float16)) }
+        encoder.update(parameters: ModuleParameters.unflattened(fp16))
+
+        let features = MLXRandom.normal([1, config.featIn, 40])
+        let (out, _) = encoder(features)
+        #expect(out.dtype == .float16)
+    }
 
     @Test func cohereConfigDecoding() throws {
         let json = """
@@ -2316,7 +2456,7 @@ struct CohereTranscribeSTTTests {
         )
     }
 
-    @Test func fromDirectoryFixtureSmokeTest() throws {
+    @Test func fromDirectoryFixtureSmokeTest() async throws {
         let fixtureDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cohere-fixture-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
@@ -2384,6 +2524,23 @@ struct CohereTranscribeSTTTests {
         #expect(output.promptTokens == 9)
         #expect(output.generationTokens == 0)
         #expect(output.totalTokens == 9)
+
+        // Exercise both stream branches on the same deterministic checkpoint.
+        for chunkDuration: Float in [1200, 0.5] {
+            let audio = MLXArray.zeros([16_000])
+            let parameters = STTGenerateParameters(
+                language: "en", chunkDuration: chunkDuration, minChunkDuration: 0.1
+            )
+            let expected = model.generate(audio: audio, generationParameters: parameters)
+            var results: [STTOutput] = []
+            for try await event in model.generateStream(audio: audio, generationParameters: parameters) {
+                if case .result(let output) = event { results.append(output) }
+            }
+            #expect(results.count == 1)
+            #expect(results.first?.text == expected.text)
+            #expect(results.first?.promptTokens == expected.promptTokens)
+            #expect(results.first?.generationTokens == expected.generationTokens)
+        }
     }
 }
 
@@ -2626,6 +2783,46 @@ struct Qwen3ASRHelperTests {
 
         #expect(windowLengths == [104, 104, 73, 104, 5])
         #expect(windowLengths.reduce(0, +) == 390)
+    }
+}
+
+struct Qwen3ASRNetworkTests {
+
+    /// `maxTokens` caps each chunk. With a cap far below one chunk's transcript, a whole-file
+    /// budget runs out in the first chunk and drops the rest without a segment (#248).
+    @Test func qwen3ASRMaxTokensCapsEachChunk() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["MLXAUDIO_ENABLE_NETWORK_TESTS"] == "1" else {
+            print("Skipping network Qwen3-ASR test. Set MLXAUDIO_ENABLE_NETWORK_TESTS=1 to enable.")
+            return
+        }
+
+        let repo = env["MLXAUDIO_QWEN3_ASR_REPO"] ?? "mlx-community/Qwen3-ASR-0.6B-4bit"
+        let model = try await Qwen3ASRModel.fromPretrained(repo)
+        let audioURL = Bundle.module.url(
+            forResource: "conversational_a", withExtension: "wav", subdirectory: "media"
+        )!
+        let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: model.sampleRate)
+        let chunkDuration: Float = 4.0
+        let maxTokens = 6
+        let chunkCount = splitAudioIntoChunks(
+            audio, sampleRate: model.sampleRate, chunkDuration: chunkDuration
+        ).count
+        #expect(chunkCount >= 2)
+
+        let output = model.generate(
+            audio: audio, maxTokens: maxTokens, language: "en", chunkDuration: chunkDuration
+        )
+        #expect(output.segments?.count == chunkCount)
+        #expect(output.generationTokens > maxTokens)
+
+        var streamedInfo: STTGenerationInfo?
+        for try await event in model.generateStream(
+            audio: audio, maxTokens: maxTokens, language: "en", chunkDuration: chunkDuration
+        ) {
+            if case .info(let info) = event { streamedInfo = info }
+        }
+        #expect((streamedInfo?.generationTokenCount ?? 0) > maxTokens)
     }
 }
 
@@ -2916,6 +3113,54 @@ struct ParakeetSTTTests {
 
         let mergedLCS = ParakeetAlignment.mergeLongestCommonSubsequence(a, b, overlapDuration: 0.6)
         #expect(mergedLCS.map(\.id) == [1, 2, 3, 4])
+    }
+
+    @Test func settledTokensSurviveEveryMergeBranch() {
+        func token(_ id: Int, _ start: Double, _ duration: Double = 0.2, _ text: String = " w") -> ParakeetAlignedToken {
+            .init(id: id, text: text, start: start, duration: duration)
+        }
+        func check(_ branch: String, _ a: [ParakeetAlignedToken], _ b: [ParakeetAlignedToken], tail: [Int]) {
+            let k = ParakeetModel.settledTokens(a, before: 9.0, overlapDuration: 1.0).count
+            let merged = (try? ParakeetAlignment.mergeLongestContiguous(a, b, overlapDuration: 1.0))
+                ?? ParakeetAlignment.mergeLongestCommonSubsequence(a, b, overlapDuration: 1.0)
+            let ids = merged.map(\.id)
+            #expect(Array(ids.prefix(k)) == a.prefix(k).map(\.id), "\(branch)")
+            #expect(Array(ids.dropFirst(k)) == tail, "\(branch)")
+        }
+
+        let a = (1...20).map { token($0, Double($0 - 1) * 0.5) }
+        #expect(ParakeetModel.settledTokens(a, before: 9.0, overlapDuration: 1.0).map(\.id) == Array(1...16))
+
+        check("a + b", a, [token(21, 9.8), token(22, 10.3)], tail: [17, 18, 19, 20, 21, 22])
+        check("few overlap tokens", a, [token(19, 9.1), token(21, 11.0)], tail: [17, 18, 19, 21])
+        check(
+            "contiguous match, revised tail",
+            Array(a.prefix(19)) + [token(20, 9.5), token(50, 9.6, 0, ".")],
+            [token(19, 9.02), token(20, 9.52), token(60, 9.6, 0.2, " seven"), token(61, 9.8, 0.2, " times")],
+            tail: [17, 18, 19, 20, 60, 61]
+        )
+        check(
+            "LCS fallback",
+            a, [token(19, 9.02), token(77, 9.3), token(20, 9.52), token(21, 10.0), token(22, 10.5)],
+            tail: [17, 18, 19, 77, 20, 21, 22]
+        )
+        check("LCS without pairs", a, [token(90, 9.1), token(91, 9.4), token(92, 10.0)], tail: [17, 18, 19, 91, 92])
+
+        var a6 = a
+        a6[14] = token(15, 7.0, 1.5)
+        #expect(ParakeetModel.settledTokens(a6, before: 9.0, overlapDuration: 1.0).map(\.id) == Array(1...14))
+        check(
+            "end times out of order",
+            a6, [token(19, 9.02), token(77, 9.3), token(20, 9.52), token(21, 10.0)],
+            tail: [15, 16, 17, 18, 19, 77, 20, 21]
+        )
+        check(
+            "token ending at the next chunk start is not settled",
+            Array(a.prefix(16))
+                + [token(17, 8.0), token(18, 8.55), token(19, 8.7), token(20, 8.8, 0.2, "."), token(21, 8.95)],
+            [token(18, 9.0), token(19, 9.1), token(22, 9.5)],
+            tail: [17, 18, 19, 22]
+        )
     }
 
     @Test func melPreprocessingProducesExpectedShape() {
@@ -3281,6 +3526,54 @@ struct NemotronASRTests {
         #expect(model.parameters().flattened().contains { key, _ in key.hasPrefix("prompt_kernel.") } == false)
     }
 
+    @Test func incrementalMelFramesMatchFullMelBitForBit() {
+        guard mlxRuntimeEnabled else {
+            print("Skipping Nemotron ASR MLX runtime test. Set MLXAUDIO_ENABLE_MLX_RUNTIME_TESTS=1 to enable.")
+            return
+        }
+        // Stream prefixes on both sides of the split-K threshold (257 frames), up to
+        // 90 s (9001 frames, past the 8192-row tile switch on Max/Ultra GPUs).
+        let config = NemotronASRPreprocessConfig()
+        let basis = NemotronASRAudio.MelBasis(config: config)
+        let hop = config.hopLength
+        let audio = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            MLXRandom.uniform(low: Float(-1), high: Float(1), [90 * 16_000 + 37]).asArray(Float.self)
+        }
+        // With an odd nFft and a length that is a multiple of hop, 1 + length / hop overcounts.
+        let oddConfig = NemotronASRPreprocessConfig(nFft: 511)
+        let oddMel = NemotronASRAudio.logMelSpectrogram(MLXArray(Array(audio[..<(300 * hop)])), config: oddConfig)
+        #expect(NemotronASRAudio.frameCount(sampleCount: 300 * hop, config: oddConfig) == oddMel.shape[1])
+        for length in [16_037, 256 * hop, 257 * hop + 5, 30 * 16_000 + 37, audio.count] {
+            let samples = Array(audio[..<length])
+            let full = NemotronASRAudio.logMelSpectrogram(MLXArray(samples), config: config)
+            let total = full.shape[1]
+            #expect(NemotronASRAudio.frameCount(sampleCount: length, config: config) == total)
+            var ranges = [(0, 2), (0, total), (total - 1, total)]
+            for size in [2, 30, 114, 258] where size <= total {
+                ranges.append((((total - size) / 2) & ~1, ((total - size) / 2 & ~1) + size))
+                ranges.append((total - size, total))
+            }
+            for (first, end) in ranges {
+                let lo = first & ~1
+                let offset = max(0, lo * hop - config.nFft / 2 - 1)
+                let usesWhole = total < NemotronASRAudio.gemmMinRows(config: config)
+                // Trimmed like the session: from the first needed sample, once allowed.
+                let start = usesWhole ? 0 : offset
+                let (mel, melOffset) = NemotronASRAudio.streamMelFrames(
+                    Array(samples[start...]), offset: start, first: lo, end: end,
+                    config: config, basis: basis
+                )
+                let got = mel[0..., (first - melOffset)..<(end - melOffset), 0...]
+                let expected = full[0..., first..<end, 0...]
+                #expect(got.shape == expected.shape)
+                #expect(
+                    MLX.all(got .== expected).item(Bool.self),
+                    "length \(length), frames \(first)..<\(end)"
+                )
+            }
+        }
+    }
+
     @Test func legacyQuantizedPointwiseConvolutionSanitizesAsConv1dWeight() {
         guard mlxRuntimeEnabled else {
             print("Skipping Nemotron ASR MLX runtime test. Set MLXAUDIO_ENABLE_MLX_RUNTIME_TESTS=1 to enable.")
@@ -3436,6 +3729,181 @@ struct NemotronASRTests {
         let coarse = sessionText(model, audio, feed: 1500)
         #expect(fine == coarse)
     }
+
+    /// Greedy RNN-T that reruns the decoder and the full joint on every frame (the
+    /// loop before the prediction cache). Returns the non-special token ids, the
+    /// frames left on blank, the most symbols emitted on one frame, and the frame
+    /// of every emission.
+    private func perFrameRecomputeDecode(
+        _ model: NemotronASRModel, _ prompted: MLXArray
+    ) -> (ids: [Int], blankFrames: Int, maxPerFrame: Int, emissionFrames: [Int]) {
+        var ids: [Int] = []
+        var emissionFrames: [Int] = []
+        var blankFrames = 0
+        var maxPerFrame = 0
+        var emittedHere = 0
+        var lastToken = model.blankTokenID
+        var decoderState: NemoLSTMState?
+        var time = 0
+        var newSymbols = 0
+        while time < prompted.shape[1] {
+            let frame = prompted[0..., time..<(time + 1), 0...]
+            let currentToken: MLXArray? = lastToken == model.blankTokenID
+                ? nil
+                : MLXArray(Int32(lastToken)).reshaped([1, 1]).asType(.int32)
+            let out = model.decoder(currentToken, state: decoderState)
+            let token = model.joint(frame, out.0.asType(frame.dtype)).argMax(axis: -1).item(Int.self)
+            let step = NemoDecodingLogic.rnntStep(
+                predictedToken: token, blankToken: model.blankTokenID, time: time,
+                newSymbols: newSymbols, maxSymbols: model.maxSymbols
+            )
+            if step.emittedToken {
+                emittedHere += 1
+                emissionFrames.append(time)
+                lastToken = token
+                decoderState = (hidden: out.1.hidden?.asType(frame.dtype), cell: out.1.cell?.asType(frame.dtype))
+                if !NemotronASRTokenizer.isSpecialToken(token, vocabulary: model.vocabulary) {
+                    ids.append(token)
+                }
+            } else {
+                blankFrames += 1
+            }
+            if step.nextTime != time {
+                maxPerFrame = max(maxPerFrame, emittedHere)
+                emittedHere = 0
+            }
+            time = step.nextTime
+            newSymbols = step.nextNewSymbols
+        }
+        return (ids, blankFrames, maxPerFrame, emissionFrames)
+    }
+
+    /// The random tiny model may predict blank everywhere or nowhere. Shift the
+    /// joint's blank logit bias until the per-frame decode of `prompted` satisfies
+    /// `accept`. Shifts sit midway between the blank margins of neighbouring frames,
+    /// away from argmax ties. Special tokens are dropped from the decoded ids, and
+    /// the random joint may favour one (<unk>, <en-US>) on every frame, so their
+    /// logits are pushed down first.
+    private func calibrateBlankBias(
+        _ model: NemotronASRModel,
+        _ prompted: MLXArray,
+        accept: ((ids: [Int], blankFrames: Int, maxPerFrame: Int, emissionFrames: [Int])) -> Bool
+    ) throws -> Bool {
+        let blank = model.blankTokenID
+        let vocab = model.vocabulary
+        var bias = model.joint.outputProj.bias!.asType(.float32).asArray(Float.self)
+        for id in vocab.indices where NemotronASRTokenizer.isSpecialToken(id, vocabulary: vocab) {
+            bias[id] -= 1000
+        }
+        try model.joint.outputProj.update(
+            parameters: ModuleParameters.unflattened(["bias": MLXArray(bias)]),
+            verify: .noUnusedKeys
+        )
+        let pred = model.decoder(nil, state: nil).0.asType(prompted.dtype)
+        let logits = model.joint(prompted, pred)  // (1, T, 1, J)
+        let classes = logits.shape[3]
+        let values = logits.asType(.float32).asArray(Float.self)
+        var margins: [Float] = []
+        for t in 0..<logits.shape[1] {
+            let row = Array(values[(t * classes)..<((t + 1) * classes)])
+            let bestOther = row.enumerated().filter { $0.offset != blank }.map(\.element).max()!
+            margins.append(row[blank] - bestOther)
+        }
+        margins.sort()
+
+        let candidates = zip(margins, margins.dropFirst()).map { -($0 + $1) / 2 }
+        var tried: [String] = []
+        for shift in candidates.reversed() {
+            var shifted = bias
+            shifted[blank] += shift
+            try model.joint.outputProj.update(
+                parameters: ModuleParameters.unflattened(["bias": MLXArray(shifted)]),
+                verify: .noUnusedKeys
+            )
+            let run = perFrameRecomputeDecode(model, prompted)
+            if accept(run) { return true }
+            tried.append(
+                "shift \(shift): ids \(run.ids.count) blank \(run.blankFrames) "
+                    + "maxPerFrame \(run.maxPerFrame) emissions \(run.emissionFrames.count)"
+            )
+        }
+        print("calibrateBlankBias found no shift:\n" + tried.joined(separator: "\n"))
+        return false
+    }
+
+    /// The stream RNN-T decode reuses the prediction output on blank frames and reads
+    /// several frames per host sync; it must emit the same tokens as recomputing the
+    /// decoder and joint on every frame.
+    @Test func streamRNNTDecodeMatchesPerFrameRecompute() throws {
+        guard mlxRuntimeEnabled else {
+            print("Skipping Nemotron ASR MLX runtime test. Set MLXAUDIO_ENABLE_MLX_RUNTIME_TESTS=1 to enable.")
+            return
+        }
+        // Other suites run concurrently, so seed the tiny model's weights in a local RNG state.
+        let model = try withRandomState(MLXRandom.RandomState(seed: 0)) { try tinyModel() }
+        let values = moduloFloatFixtureValues(count: 1 * 128 * 16, multiplier: 7, modulus: 23, divisor: 23.0)
+        let mel = MLXArray(values).reshaped([1, 128, 16])
+        let prompted = model.applyPrompt(model.encoder(mel, attContextSize: [4, 1]).0, language: "en-US")
+        let frames = prompted.shape[1]
+        // Blank frames, emitted tokens, a frame with 2+ symbols, and an emission on
+        // a frame that is not a multiple of 4 (inside a 4-frame sync batch).
+        try #require(try calibrateBlankBias(model, prompted) { run in
+            !run.ids.isEmpty && run.blankFrames > 0 && run.maxPerFrame >= 2
+                && run.emissionFrames.contains(where: { $0 % 4 != 0 })
+        })
+
+        let reference = perFrameRecomputeDecode(model, prompted)
+        #expect(!reference.ids.isEmpty)
+        #expect(reference.blankFrames > 0)
+        #expect(reference.maxPerFrame >= 2)
+        // The stream decode reads tokens 4 frames per sync; an emission off a
+        // multiple of 4 lands inside a batch, not at its start.
+        #expect(reference.emissionFrames.contains(where: { $0 % 4 != 0 }))
+
+        // Two chunks, so the cache also carries across calls. The first chunk's length
+        // is not a multiple of 4, so it ends in a batch shorter than 4.
+        let state = NemotronASRStreamRNNTState(blankToken: model.blankTokenID)
+        let split = frames / 2 + 1
+        #expect(split % 4 != 0)
+        model.streamRNNTDecode(prompted[0..., 0..<split, 0...], state: state, frameSeconds: 0.08)
+        model.streamRNNTDecode(prompted[0..., split..<frames, 0...], state: state, frameSeconds: 0.08)
+        #expect(state.results.map(\.id) == reference.ids)
+    }
+
+    /// Offline `decode` (full-sequence encoder, chunked-limited mask) and the
+    /// cache-aware stream encoder + stream RNN-T must emit the same tokens at the
+    /// native chunk size.
+    @Test func offlineDecodeMatchesCacheAwareStream() throws {
+        guard mlxRuntimeEnabled else {
+            print("Skipping Nemotron ASR MLX runtime test. Set MLXAUDIO_ENABLE_MLX_RUNTIME_TESTS=1 to enable.")
+            return
+        }
+        // Other suites run concurrently, so seed the tiny model's weights in a local RNG state.
+        let model = try withRandomState(MLXRandom.RandomState(seed: 0)) { try tinyModel() }
+        let values = moduloFloatFixtureValues(count: 1 * 128 * 16, multiplier: 7, modulus: 23, divisor: 23.0)
+        let mel = MLXArray(values).reshaped([1, 128, 16])
+        // Calibrate on the same encoder input `decode` sees.
+        let features = mel.asType(model.computeDType)
+        let prompted = model.applyPrompt(model.encoder(features, attContextSize: [4, 1]).0, language: "en-US")
+        // Only needs blank frames and emitted tokens; the stricter conditions are
+        // covered by streamRNNTDecodeMatchesPerFrameRecompute.
+        try #require(try calibrateBlankBias(model, prompted) { run in
+            !run.ids.isEmpty && run.blankFrames > 0
+        })
+
+        let offline = model.decode(mel: mel, language: "en-US", attContextSize: [4, 1])
+        let offlineIds = offline.sentences.flatMap(\.tokens).map(\.id)
+
+        let state = NemotronASRStreamRNNTState(blankToken: model.blankTokenID)
+        model.cacheAwareStreamEncode(mel, language: "en-US") { chunk in
+            model.streamRNNTDecode(chunk, state: state, frameSeconds: 0.08)
+        }
+        // Same alignment pass as `decode`, so both lists are ordered the same way.
+        let streamIds = NemoAlignment.tokensToSentences(state.results).flatMap(\.tokens).map(\.id)
+
+        #expect(!offlineIds.isEmpty)
+        #expect(streamIds == offlineIds)
+    }
 }
 
 struct VoxtralRealtimeSTTTests {
@@ -3494,7 +3962,7 @@ struct VoxtralRealtimeSTTTests {
             encoding: .utf8
         )
 
-        let tokenizer = try VoxtralRealtimeTokenizer.fromModelDirectory(fixtureDir)
+        let tokenizer = try TekkenTokenizer.fromModelDirectory(fixtureDir)
         let text = tokenizer.decode(tokenIds: [1, 1000, 1001, 2, 32])
         #expect(text == "hello")
     }
@@ -3840,6 +4308,26 @@ struct FireRedASR2Tests {
         #expect(cache[0]?.shape == [1, 2, 16])
     }
 
+    @Test func longAudioIsDecodedInChunks() {
+        let config = FireRedASR2Config(
+            odim: 16,
+            dModel: 16,
+            eosID: 99,
+            encoder: FireRedASR2EncoderConfig(nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15),
+            decoder: FireRedASR2DecoderConfig(nLayers: 1, nHead: 4, dModel: 16)
+        )
+        let model = FireRedASR2Model(config)
+        let audio = MLXRandom.normal([640_000]) * 0.1
+        func passes(chunkDuration: Float) -> Int {
+            model.generate(
+                audio: audio,
+                generationParameters: STTGenerateParameters(maxTokens: 1, chunkDuration: chunkDuration)
+            ).generationTokens
+        }
+        #expect(passes(chunkDuration: 1200) == 1)
+        #expect(passes(chunkDuration: 10) >= 3)
+    }
+
     @Test func sanitizeRemapsAndTransposesWeights() {
         let weights: [String: MLXArray] = [
             "encoder.input_preprocessor.conv.0.weight": MLXArray.zeros([8, 1, 3, 3], type: Float.self),
@@ -4072,9 +4560,9 @@ struct SenseVoiceTests {
         #expect(sanitized["encoder.encoders.0.self_attn.fsmn_block.weight"]?.shape == [64, 5, 1])
     }
 
-    @Test func fromDirectoryFixtureSmokeTest() throws {
+    @Test func sharedLoaderLoadsSymlinkedLocalCheckpoint() async throws {
         let fixtureDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sensevoice-fixture-\(UUID().uuidString)")
+            .appendingPathComponent("stt-checkpoint-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: fixtureDir) }
 
@@ -4137,7 +4625,10 @@ struct SenseVoiceTests {
         }
         try MLX.save(arrays: weights, url: fixtureDir.appendingPathComponent("model.safetensors"))
 
-        let model = try SenseVoiceModel.fromDirectory(fixtureDir)
+        let alias = fixtureDir.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixtureDir)
+        defer { try? FileManager.default.removeItem(at: alias) }
+        let model = try #require(try await STT.loadModel(modelRepo: alias.path) as? SenseVoiceModel)
         let output = model.generate(
             audio: MLXArray(Array(repeating: Float(0), count: 16_000)),
             generationParameters: STTGenerateParameters(language: "en")
@@ -4304,6 +4795,63 @@ struct GraniteSpeechModuleTests {
 @Suite("Whisper Tests", .serialized)
 struct WhisperTests {
 
+    @Test func transcriptDeltasWaitForACharacterSplitAcrossTokens() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data =
+            #"{"model":{"type":"BPE","vocab":{"<unk>":0,"C":1,"a":2,"f":3,"Ã":4,"©":5},"merges":[],"unk_token":"<unk>"},"decoder":{"type":"ByteLevel"}}"#
+        try Data(data.utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"tokenizer_class":"GPT2Tokenizer","unk_token":"<unk>"}"#.utf8).write(
+            to: directory.appendingPathComponent("tokenizer_config.json"))
+        let tokenizer = try await loadSTTTokenizer(from: directory)
+        let tokens = [1, 2, 3, 4, 5, 1]
+        #expect(tokenizer.decode(tokens: Array(tokens.prefix(4))) == "Caf\u{FFFD}")
+
+        var sent = ""
+        var stream = ""
+        for count in 1 ... tokens.count {
+            let text = tokenizer.decode(tokens: Array(tokens.prefix(count)))
+            if let delta = transcriptDelta(from: sent, to: text) {
+                stream += delta
+                sent = text
+            }
+        }
+        #expect(stream == "CaféC")
+
+        sent = ""
+        stream = ""
+        for text in ["नम", "नमस", "नमस्", "नमस्त", "नमस्ते"] {
+            if let delta = transcriptDelta(from: sent, to: text) {
+                stream += delta
+                sent = text
+            }
+        }
+        #expect(stream == "नमस्ते")
+
+        let pieces = ["E4", "B8", "AD", "E6", "96", "87"].map { "[\"<0x\($0)>\",0]" }
+        let json =
+            #"{"model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0],"#
+            + pieces.joined(separator: ",") + "]}}"
+        let sentencePiece = try SentencePieceTokenizer(tokenizerJSONData: Data(json.utf8))
+        #expect(sentencePiece.decode([1, 2, 3, 4]) == "")
+        sent = ""
+        stream = ""
+        for count in 1 ... pieces.count {
+            let text = sentencePiece.decode(Array(1 ... count))
+            if let delta = transcriptDelta(from: sent, to: text) {
+                stream += delta
+                sent = text
+            }
+        }
+        #expect(stream == "中文")
+
+        #expect(transcriptDelta(from: "Caf", to: "Caf\u{FFFD}") == nil)
+        #expect(transcriptDelta(from: "Caf", to: "Caf\u{FFFD}", complete: true) == "\u{FFFD}")
+        #expect(transcriptDelta(from: "Café", to: "Café", complete: true) == nil)
+    }
+
     @Test func configDefaultsMatchOpenAIWhisperTiny() {
         let defaults = WhisperConfig()
         #expect(defaults.modelType == "whisper")
@@ -4360,6 +4908,145 @@ struct WhisperTests {
         let hidden = encoder(features)
         // Conv2 has stride 2, so 3000 -> 1500.
         #expect(hidden.shape == [1, config.maxSourcePositions, config.dModel])
+    }
+
+    // Long-form decoding. Toy vocabulary: text 0..<8, end of text 8, <|notimestamps|> 9,
+    // timestamps from 10 (<|0.00|>) upward.
+    private static let tb = 10
+
+    private static func allowed(_ logits: MLXArray) -> [Int] {
+        let values = logits.asArray(Float.self)
+        return values.indices.filter { values[$0] > -1e8 }
+    }
+
+    private static func rules(_ generated: [Int], logits: [Float]? = nil) -> [Int] {
+        // By default text is far more likely than all timestamps together.
+        let raw = MLXArray(logits ?? (0 ..< 200).map { $0 < tb ? Float(10) : 0 })
+        return allowed(
+            WhisperModel.applyTimestampRules(
+                raw, generated: generated, timestampBegin: tb, endOfText: 8, noTimestamps: 9))
+    }
+
+    @Test func timestampRulesStartWithAnEarlyTimestamp() {
+        // First token: a timestamp no later than 1.0 s (index 50).
+        #expect(Self.rules([]) == Array(Self.tb ... Self.tb + 50))
+    }
+
+    @Test func timestampRulesPairAndNeverDecrease() {
+        // Inside a segment: text, end of text, or a timestamp after the opening one.
+        #expect(Self.rules([12, 3]) == Array(0 ... 8) + Array(13 ..< 200))
+        // Just closed a segment: end of text or the next opening timestamp, which may
+        // repeat the closing one.
+        #expect(Self.rules([12, 3, 14]) == [8] + Array(14 ..< 200))
+        // After a timestamp pair: text only (or end of text).
+        #expect(Self.rules([12, 3, 14, 14]) == Array(0 ... 8))
+    }
+
+    @Test func timestampRulesForceATimestampWhenTimestampsDominate() {
+        // Each text token alone is less likely than all timestamps together.
+        var logits = [Float](repeating: 0, count: 200)
+        for i in 0 ..< Self.tb { logits[i] = 1 }
+        #expect(Self.rules([12, 3], logits: logits) == Array(13 ..< 200))
+    }
+
+    @Test func splitWindowSeeksToTheLastClosedSegment() {
+        let tb = Self.tb
+        // Two closed segments (0.00-2.00, 2.00-3.00), then an unfinished one.
+        let split = WhisperModel.splitWindow(
+            tokens: [tb, 1, 2, tb + 100, tb + 100, 3, tb + 150, tb + 150, 4],
+            timestampBegin: tb, segmentFrames: 3000)
+        #expect(split.segments.count == 2)
+        #expect(split.segments[0].tokens == [tb, 1, 2, tb + 100])
+        #expect(abs(split.segments[1].start - 2.0) < 1e-9 && abs(split.segments[1].end - 3.0) < 1e-9)
+        #expect(split.seekFrames == 300)
+    }
+
+    @Test func splitWindowConsumesTheWindowAfterASingleTimestampEnding() {
+        let tb = Self.tb
+        let split = WhisperModel.splitWindow(
+            tokens: [tb, 1, tb + 50, tb + 50, 2, tb + 120], timestampBegin: tb, segmentFrames: 3000)
+        #expect(split.segments.map(\.tokens) == [[tb, 1, tb + 50], [tb + 50, 2, tb + 120]])
+        #expect(split.seekFrames == 3000)
+    }
+
+    @Test func splitWindowWithoutTimestampPairsIsOneSegment() {
+        let tb = Self.tb
+        let split = WhisperModel.splitWindow(tokens: [tb, 1, 2], timestampBegin: tb, segmentFrames: 1500)
+        #expect(split.segments.count == 1)
+        #expect(abs(split.segments[0].end - 15.0) < 1e-9)
+        #expect(split.seekFrames == 1500)
+    }
+
+    @Test(arguments: [
+        ([1, 2], "你好世界", ["你好", "世界"]),
+        ([3, 4, 5], "Hello  world!", ["Hello", "world", "!"]),
+    ])
+    func timestampedTranscriptPreservesTokenSpacing(
+        textTokens: [Int], expected: String, segmentTexts: [String]
+    ) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("whisper-tokenizer-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try JSONSerialization.data(withJSONObject: [
+            "model": [
+                "type": "BPE", "unk_token": "<unk>", "merges": [],
+                "vocab": ["<unk>": 0, "你好": 1, "世界": 2, " Hello": 3, "  world": 4, "!": 5],
+            ],
+        ]).write(to: directory.appendingPathComponent("tokenizer.json"))
+        try JSONSerialization.data(withJSONObject: [
+            "tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>",
+            "clean_up_tokenization_spaces": false,
+        ]).write(to: directory.appendingPathComponent("tokenizer_config.json"))
+        let generationConfig = try JSONDecoder().decode(WhisperGenerationConfig.self, from: Data(
+            #"{"decoder_start_token_id":7,"eos_token_id":8,"no_timestamps_token_id":9,"is_multilingual":false}"#.utf8))
+        let tokenizer = try await WhisperTokenizer(
+            modelDirectory: directory, baseConfig: WhisperConfig(), generationConfig: generationConfig)
+        var transcript = WhisperModel.Transcript(tokenizer: tokenizer)
+        var streamed = ""
+        // These segments can come from one window or successive seek windows.
+        for (index, token) in textTokens.enumerated() {
+            transcript.append(
+                [Self.tb + index * 50, token, Self.tb + (index + 1) * 50],
+                start: Double(index), end: Double(index + 1),
+                onTokenDelta: { streamed += $0 }
+            )
+        }
+
+        #expect(transcript.text == expected)
+        #expect(transcript.text == streamed.trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(transcript.segments.compactMap { $0["text"] as? String } == segmentTexts)
+    }
+}
+
+struct WhisperTranslateNetworkTests {
+
+    @Test func whisperTranslateTaskReachesThePrompt() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["MLXAUDIO_ENABLE_NETWORK_TESTS"] == "1" else {
+            print("Skipping network Whisper translate test. Set MLXAUDIO_ENABLE_NETWORK_TESTS=1 to enable.")
+            return
+        }
+
+        let repo = env["MLXAUDIO_WHISPER_REPO"] ?? "openai/whisper-tiny"
+        let model = try await WhisperModel.fromPretrained(repo)
+        let audioURL = Bundle.module.url(
+            forResource: "conversational_fr", withExtension: "wav", subdirectory: "media"
+        )!
+        let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: 16000)
+
+        let transcribed = model.generate(
+            audio: audio,
+            generationParameters: STTGenerateParameters(language: "fr")
+        )
+        let translated = model.generate(
+            audio: audio,
+            generationParameters: STTGenerateParameters(language: "fr", task: "translate")
+        )
+
+        // Same prompt length (one task token either way), different decode.
+        #expect(translated.promptTokens == transcribed.promptTokens)
+        #expect(!translated.text.isEmpty)
+        #expect(translated.text != transcribed.text)
     }
 }
 

@@ -2,7 +2,6 @@ import Foundation
 import HuggingFace
 @preconcurrency import MLX
 import MLXAudioCore
-import MLXLMCommon
 import MLXNN
 
 public enum IndexTTSError: Error, LocalizedError {
@@ -103,17 +102,27 @@ public enum IndexTTSTextNormalizer {
 
     private static func normalizeEnglish(_ text: String) -> String {
         var result = expandContractions(text)
+        // Commas belong to the amount only when followed by more digits.
+        // The cents follow a decimal point; a period with no digits after it
+        // ends the sentence.
         result = replacingMatches(
             in: result,
-            pattern: #"\$\s*[0-9,.\s]+"#
-        ) { match, _ in
-            let digits = extractDigits(match)
-            guard let number = Int(digits), !digits.isEmpty else {
+            pattern: #"\$\s*(\d+(?:,\d+)*)(?:\.(\d+))?"#
+        ) { match, captures in
+            guard let dollars = Int(extractDigits(captures[0])) else {
                 return match
             }
-            return "\(numberToWords(number)) dollar\(number == 1 ? "" : "s") "
+            let fraction = captures[1].prefix(2)
+            let cents = (Int(fraction) ?? 0) * (fraction.count == 1 ? 10 : 1)
+            var words: [String] = []
+            if dollars != 0 || cents == 0 {
+                words.append("\(numberToWords(dollars)) dollar\(dollars == 1 ? "" : "s")")
+            }
+            if cents != 0 {
+                words.append("\(numberToWords(cents)) cent\(cents == 1 ? "" : "s")")
+            }
+            return words.joined(separator: " ")
         }
-        result = trimTrailingWhitespace(result)
 
         result = replacingMatches(
             in: result,
@@ -363,7 +372,7 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
     public func prepareInputEmbedding(
         textTokenIDs: [Int],
         conditioningLatents: MLXArray
-    ) throws -> sending IndexTTSPreparedEmbedding {
+    ) throws -> IndexTTSPreparedEmbedding {
         try core.prepareInputEmbedding(textTokenIDs: textTokenIDs, conditioningLatents: conditioningLatents)
     }
 
@@ -403,7 +412,7 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
         topP: Float = 1.0,
         topK: Int = 0,
         minP: Float = 0
-    ) throws -> sending IndexTTSMelGeneration {
+    ) throws -> IndexTTSMelGeneration {
         try core.generateMelTokens(
             textTokenIDs: textTokenIDs,
             conditioningLatents: conditioningLatents,
@@ -470,11 +479,11 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
     public func generate(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) async throws -> sending MLXArray {
+    ) async throws -> MaterializedArray {
         _ = voice
         _ = refText
         _ = language
@@ -489,7 +498,7 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
             from: refAudio,
             sampleRate: config.sampleRate
         )
-        return try generateWaveform(
+        return (try generateWaveform(
             textTokenIDs: textTokenIDs,
             referenceFeatures: features,
             maxTokens: maxTokens,
@@ -497,21 +506,19 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
             topP: generationParameters.topP,
             topK: generationParameters.topK,
             minP: generationParameters.minP
-        )
+        )).materialized()
     }
 
     public func generateStream(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) -> sending AsyncThrowingStream<AudioGeneration, Error> {
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         let (stream, continuation) = AsyncThrowingStream<AudioGeneration, Error>.makeStream()
-        let refAudio = SendingBox(refAudio)
         let task = Task { @Sendable [weak self] in
-            let refAudio = refAudio.take()
             guard let self else {
                 continuation.finish(throwing: AudioGenerationError.modelNotInitialized("IndexTTS model deallocated"))
                 return
@@ -538,12 +545,12 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
     public func generateStream(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters,
         streamingInterval: Double
-    ) -> sending AsyncThrowingStream<AudioGeneration, Error> {
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         _ = streamingInterval
         return generateStream(
             text: text,

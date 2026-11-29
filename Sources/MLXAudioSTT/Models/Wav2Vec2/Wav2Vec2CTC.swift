@@ -489,13 +489,12 @@ public final class Wav2Vec2CTCModel: Module, STTGenerationModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters
     ) -> AsyncThrowingStream<STTGeneration, Error> {
-        AsyncThrowingStream { continuation in
+        makeSTTStream { [self] continuation in
             let output = self.generate(audio: audio, generationParameters: generationParameters)
             if !output.text.isEmpty {
                 continuation.yield(.token(output.text))
             }
             continuation.yield(.result(output))
-            continuation.finish()
         }
     }
 
@@ -547,7 +546,8 @@ public final class Wav2Vec2CTCModel: Module, STTGenerationModel {
 
     public static func fromPretrained(
         _ modelName: String,
-        language: String? = nil
+        language: String? = nil,
+        cache: HubCache = .default
     ) async throws -> Wav2Vec2CTCModel {
         let expanded = (modelName as NSString).expandingTildeInPath
         if FileManager.default.fileExists(atPath: expanded) {
@@ -565,7 +565,8 @@ public final class Wav2Vec2CTCModel: Module, STTGenerationModel {
             repoID: repoID,
             requiredExtension: "safetensors",
             additionalMatchingPatterns: ["*.json"],
-            hfToken: hfToken
+            hfToken: hfToken,
+            cache: cache
         )
         return try fromModelDirectory(modelDir, language: language)
     }

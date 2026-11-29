@@ -2,7 +2,6 @@ import Foundation
 import MLX
 import MLXAudioCore
 import MLXNN
-import MLXLMCommon
 
 // MARK: - Config
 
@@ -28,6 +27,8 @@ public struct TransformerConfig {
     public let kvRepeat: Int
     public let dimFeedforward: Int
     public let convLayout: Bool
+    public let gelu: String
+    public let ropeTraditional: Bool
 
     public init(
         dModel: Int,
@@ -50,7 +51,9 @@ public struct TransformerConfig {
         maxSeqLen: Int,
         kvRepeat: Int,
         dimFeedforward: Int,
-        convLayout: Bool
+        convLayout: Bool,
+        gelu: String = "erf",
+        ropeTraditional: Bool = true
     ) {
         self.dModel = dModel
         self.numHeads = numHeads
@@ -73,6 +76,8 @@ public struct TransformerConfig {
         self.kvRepeat = kvRepeat
         self.dimFeedforward = dimFeedforward
         self.convLayout = convLayout
+        self.gelu = gelu
+        self.ropeTraditional = ropeTraditional
     }
 
     public var headDim: Int { dModel / numHeads }
@@ -127,7 +132,7 @@ public final class Attention: Module {
         self.scale = 1.0 / Float(Double(cfg.headDim).squareRoot())
 
         if cfg.positionalEmbedding == "rope" {
-            self._rope = ModuleInfo(wrappedValue: RoPE(dimensions: cfg.headDim, traditional: true, base: Float(cfg.maxPeriod)))
+            self._rope = ModuleInfo(wrappedValue: RoPE(dimensions: cfg.headDim, traditional: cfg.ropeTraditional, base: Float(cfg.maxPeriod)))
         } else {
             self._rope = ModuleInfo(wrappedValue: nil)
         }
@@ -156,7 +161,7 @@ public final class Attention: Module {
         (k, v) = cache.update(keys: k, values: v)
 
         let kLen = k.shape[2]
-        let kTargetLen = t + min(cfg.context, kLen - t)
+        let kTargetLen = cfg.context > 0 ? min(kLen, t - 1 + cfg.context) : t
         if kTargetLen < kLen {
             let start = kLen - kTargetLen
             k = split(k, indices: [start], axis: 2)[1]
@@ -165,7 +170,13 @@ public final class Attention: Module {
 
         let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = {
             if let mask { return .array(mask) }
-            return cfg.causal ? createAttentionMask(h: xs, cache: cache) : .none
+            guard cfg.causal else { return .none }
+            guard t > 1, cfg.context > 0, kTargetLen > cfg.context else {
+                return createAttentionMask(h: xs, cache: cache)
+            }
+            let queries = MLXArray(Int32(kTargetLen - t) ..< Int32(kTargetLen))[0..., .newAxis]
+            let keys = MLXArray(Int32(0) ..< Int32(kTargetLen))[.newAxis]
+            return .array((queries .>= keys) .&& (queries .< keys + Int32(cfg.context)))
         }()
 
         var out = MLXFast.scaledDotProductAttention(
@@ -216,16 +227,20 @@ public final class MlpGating: Module {
 }
 
 public final class MlpNoGating: Module {
+    private let _useExactGELU: Bool
     @ModuleInfo public var linear1: Linear
     @ModuleInfo public var linear2: Linear
 
     public init(cfg: TransformerConfig) {
+        precondition(["erf", "tanh"].contains(cfg.gelu), "Unsupported GELU activation: \(cfg.gelu)")
+        self._useExactGELU = cfg.gelu == "erf"
         self._linear1 = ModuleInfo(wrappedValue: Linear(cfg.dModel, cfg.dimFeedforward, bias: cfg.biasFF))
         self._linear2 = ModuleInfo(wrappedValue: Linear(cfg.dimFeedforward, cfg.dModel, bias: cfg.biasFF))
     }
 
     public func callAsFunction(_ xs: MLXArray) -> MLXArray {
-        linear2(gelu(linear1(xs)))
+        let hidden = linear1(xs)
+        return linear2(_useExactGELU ? gelu(hidden) : geluApproximate(hidden))
     }
 }
 

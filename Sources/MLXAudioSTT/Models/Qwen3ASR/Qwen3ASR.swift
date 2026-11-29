@@ -9,7 +9,6 @@ import Foundation
 import MLX
 import MLXNN
 import MLXAudioCore
-import MLXLMCommon
 import HuggingFace
 import Tokenizers
 
@@ -1352,6 +1351,7 @@ public class Qwen3ASRModel: Module {
     // MARK: - Generation
 
     /// Generate transcription from audio, automatically chunking long audio at low-energy boundaries.
+    /// `maxTokens` caps each chunk's decode, not the whole file, so long audio is never cut short.
     public func generate(
         audio: MLXArray,
         maxTokens: Int = 8192,
@@ -1378,17 +1378,14 @@ public class Qwen3ASRModel: Module {
         var segments: [[String: Any]] = []
         var totalPromptTokens = 0
         var totalGenerationTokens = 0
-        var remainingTokens = maxTokens
         var chunkLanguages: [String?] = []
 
         for (chunkAudio, offsetSec) in chunks {
-            if remainingTokens <= 0 { break }
-
             let actualChunkDuration = Float(chunkAudio.dim(0)) / Float(sampleRate)
 
             let result = generateSingleChunk(
                 audio: chunkAudio,
-                maxTokens: remainingTokens,
+                maxTokens: maxTokens,
                 temperature: temperature,
                 context: context,
                 language: forcedLanguage,
@@ -1400,7 +1397,6 @@ public class Qwen3ASRModel: Module {
             chunkLanguages.append(result.language)
             totalPromptTokens += result.promptTokens
             totalGenerationTokens += result.generationTokens
-            remainingTokens -= result.generationTokens
 
             var segment: [String: Any] = [
                 "text": result.text,
@@ -1435,6 +1431,7 @@ public class Qwen3ASRModel: Module {
     }
 
     /// Generate transcription with streaming output, automatically chunking long audio.
+    /// `maxTokens` caps each chunk's decode, as in `generate`.
     public func generateStream(
         audio: MLXArray,
         maxTokens: Int = 8192,
@@ -1470,13 +1467,13 @@ public class Qwen3ASRModel: Module {
 
                     var totalPromptTokens = 0
                     var totalGenerationTokens = 0
-                    var remainingTokens = maxTokens
-                    var allGeneratedTokens: [Int] = []
-                    var resolvedLanguage = language
+                    var chunkTexts: [String] = []
+                    var chunkLanguages: [String?] = []
 
-                    for (chunkAudio, _) in chunks {
-                        if remainingTokens <= 0 { break }
+                    for (chunkIndex, (chunkAudio, _)) in chunks.enumerated() {
                         try Task.checkCancellation()
+
+                        var resolvedLanguage = language
 
                         // Preprocess this chunk
                         let (inputFeatures, featureAttentionMask, numAudioTokens) = model.preprocessAudio(chunkAudio)
@@ -1512,7 +1509,7 @@ public class Qwen3ASRModel: Module {
                         var chunkTokens: [Int] = []
                         var languagePrefixBuffer = ""
 
-                        for _ in 0..<remainingTokens {
+                        for _ in 0..<maxTokens {
                             try Task.checkCancellation()
 
                             var lastLogits = logits[0..., -1, 0...]
@@ -1542,7 +1539,6 @@ public class Qwen3ASRModel: Module {
                             }
 
                             chunkTokens.append(nextToken)
-                            allGeneratedTokens.append(nextToken)
 
                             // Backstop for greedy callers (penalty == 1.0): same contract
                             // as generateSingleChunk. Disabled when penalty is set so legit
@@ -1574,10 +1570,19 @@ public class Qwen3ASRModel: Module {
                         }
 
                         totalGenerationTokens += chunkTokens.count
-                        remainingTokens -= chunkTokens.count
 
                         if resolvedLanguage == nil && !languagePrefixBuffer.isEmpty {
                             continuation.yield(.token(languagePrefixBuffer))
+                        }
+
+                        let parsedChunk = model.parseGeneratedChunk(
+                            tokenizer.decode(tokens: chunkTokens),
+                            forcedLanguage: language
+                        )
+                        chunkTexts.append(parsedChunk.text)
+                        chunkLanguages.append(parsedChunk.language)
+                        if !parsedChunk.text.isEmpty && chunkIndex < chunks.count - 1 {
+                            continuation.yield(.token(" "))
                         }
 
                         Memory.clearCache()
@@ -1600,10 +1605,8 @@ public class Qwen3ASRModel: Module {
                     continuation.yield(.info(info))
 
                     // Emit final result
-                    let decodedText = tokenizer.decode(tokens: allGeneratedTokens)
-                    let parsed = model.extractLanguage(from: decodedText)
-                    let outputLanguage = resolvedLanguage ?? parsed.language
-                    let text = language == nil ? parsed.text : decodedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let outputLanguage = Qwen3ASRModel.mergeLanguages(chunkLanguages)
+                    let text = chunkTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     let output = STTOutput(
                         text: text,
                         language: outputLanguage,

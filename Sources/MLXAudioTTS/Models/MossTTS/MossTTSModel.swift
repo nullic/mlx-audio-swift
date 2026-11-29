@@ -2,8 +2,7 @@ import Foundation
 import HuggingFace
 @preconcurrency import MLX
 import MLXAudioCodecs
-import MLXAudioCore
-@preconcurrency import MLXLMCommon
+@preconcurrency import MLXAudioCore
 import MLXNN
 
 public let mossTTSDefaultAudioTokenizerRepo = "OpenMOSS-Team/MOSS-Audio-Tokenizer"
@@ -755,11 +754,11 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
     public func generate(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) async throws -> sending MLXArray {
+    ) async throws -> MaterializedArray {
         _ = voice
         let inputIDs = try await promptIDs(text: text, refAudio: refAudio, refText: refText, language: language)
         let outputs: [(startLength: Int, generationIDs: MLXArray)]
@@ -775,7 +774,7 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
         } else {
             outputs = try delayPatternIDs(inputIDs: inputIDs, generationParameters: generationParameters)
         }
-        return try decodeGeneratedAudio(outputs).audio
+        return try decodeGeneratedAudio(outputs).audio.materialized()
     }
 
     private func delayPatternIDs(
@@ -896,15 +895,13 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
     public func generateStream(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) -> sending AsyncThrowingStream<AudioGeneration, Error> {
-        let refAudio = SendingBox(refAudio)
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         return AsyncThrowingStream { continuation in
             let task = Task { @Sendable in
-                let refAudio = refAudio.take()
                 do {
                     let audio = try await self.generate(
                         text: text,

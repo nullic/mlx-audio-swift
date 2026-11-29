@@ -2,7 +2,6 @@ import Foundation
 import MLX
 import MLXNN
 import MLXAudioCore
-import MLXLMCommon
 import HuggingFace
 
 public final class NemotronASRModel: Module, STTGenerationModel {
@@ -93,7 +92,9 @@ public final class NemotronASRModel: Module, STTGenerationModel {
         let chunkDuration = Double(generationParameters.chunkDuration)
         let result: NemoAlignedResult
 
-        if chunkDuration <= 0 || audioDuration <= chunkDuration {
+        if isBuffered {
+            result = generateBuffered(audio1D, language: generationParameters.language)
+        } else if chunkDuration <= 0 || audioDuration <= chunkDuration {
             result = decodeChunk(audio1D, language: generationParameters.language)
         } else {
             let chunkSamples = max(1, Int(chunkDuration * Double(sampleRate)))
@@ -135,22 +136,19 @@ public final class NemotronASRModel: Module, STTGenerationModel {
         audio: MLXArray,
         generationParameters: STTGenerateParameters
     ) -> AsyncThrowingStream<STTGeneration, Error> {
-        AsyncThrowingStream { continuation in
+        makeSTTStream { [self] continuation in
             let audio1D = self.normalizeAudioToMono(audio).asType(.float32)
             let sampleRate = self.preprocessConfig.sampleRate
             let audioDuration = Double(audio1D.shape[0]) / Double(sampleRate)
-            let mel = NemotronASRAudio.logMelSpectrogram(audio1D, config: self.preprocessConfig)
-            let frameSeconds = Double(self.encoderConfig.subsamplingFactor * self.preprocessConfig.hopLength)
-                / Double(sampleRate)
+            let frameSeconds = self.encoderFrameSeconds
 
             let rnntState = NemotronASRStreamRNNTState(blankToken: self.blankTokenID)
             var previousText = ""
-
-            // Cache-aware streaming: incremental subsampling + per-layer attn/conv
-            // caches, greedy RNN-T per chunk. Token-identical to decode() at the
-            // native chunk size; shares both loops with NemotronASRStreamSession.
-            self.cacheAwareStreamEncode(mel, language: generationParameters.language) { prompted in
+            func decodeAndEmit(_ prompted: MLXArray) {
+                let before = rnntState.results.count
                 self.streamRNNTDecode(prompted, state: rnntState, frameSeconds: frameSeconds)
+                // No new token: the rebuilt text would equal previousText.
+                guard rnntState.results.count > before else { return }
 
                 let fullText = NemoAlignment.sentencesToResult(
                     NemoAlignment.tokensToSentences(rnntState.results)
@@ -162,6 +160,27 @@ public final class NemotronASRModel: Module, STTGenerationModel {
                 if !nextText.isEmpty {
                     continuation.yield(.token(nextText))
                 }
+            }
+
+            if self.isBuffered {
+                // Buffered streaming at the model's default context, one chunk per push.
+                let encoder = NemotronASRBufferedEncoder(
+                    model: self, context: self.defaultBufferedContext, language: generationParameters.language
+                )
+                let count = audio1D.shape[0]
+                var start = 0
+                repeat {
+                    try Task.checkCancellation()
+                    let end = min(start + encoder.chunkSamples, count)
+                    encoder.push(audio1D[start..<end], final: end == count).forEach(decodeAndEmit)
+                    start = end
+                } while start < count
+            } else {
+                // Cache-aware streaming: incremental subsampling + per-layer attn/conv
+                // caches, greedy RNN-T per chunk. Token-identical to decode() at the
+                // native chunk size; shares both loops with NemotronASRStreamSession.
+                let mel = NemotronASRAudio.logMelSpectrogram(audio1D, config: self.preprocessConfig)
+                self.cacheAwareStreamEncode(mel, language: generationParameters.language, onChunk: decodeAndEmit)
             }
 
             let finalResult = NemoAlignment.sentencesToResult(
@@ -177,14 +196,14 @@ public final class NemotronASRModel: Module, STTGenerationModel {
                     )
                 )
             )
-            continuation.finish()
         }
     }
 
     func decode(
         mel: MLXArray,
         language: String? = nil,
-        attContextSize: [Int]? = nil
+        attContextSize: [Int]? = nil,
+        validMelFrames: Int? = nil
     ) -> NemoAlignedResult {
         var features = mel
         if features.ndim == 2 {
@@ -197,7 +216,8 @@ public final class NemotronASRModel: Module, STTGenerationModel {
         )
 
         features = features.asType(computeDType)
-        let encoded = encoder(features, attContextSize: attContextSize ?? defaultAttContextSize)
+        let lengths = validMelFrames.map { MLXArray([Int32($0)]) }
+        let encoded = encoder(features, lengths: lengths, attContextSize: attContextSize ?? defaultAttContextSize)
         let prompted = applyPrompt(encoded.0, language: language)
         eval(prompted, encoded.1)
 
@@ -209,22 +229,31 @@ public final class NemotronASRModel: Module, STTGenerationModel {
         var decoderState: NemoLSTMState?
         var time = 0
         var newSymbols = 0
+        // Prediction output for the current (lastToken, decoderState); cleared on
+        // emission, reused on blank frames (see NemotronASRStreamRNNTState).
+        var cached: (predProjected: MLXArray, proposedState: NemoLSTMState)?
 
         while time < maxLength {
             let frame = prompted[0..., time..<(time + 1), 0...]
-            let currentToken: MLXArray? = lastToken == blankTokenID
-                ? nil
-                : MLXArray(Int32(lastToken)).reshaped([1, 1]).asType(.int32)
+            let prediction: (predProjected: MLXArray, proposedState: NemoLSTMState)
+            if let cached {
+                prediction = cached
+            } else {
+                let currentToken: MLXArray? = lastToken == blankTokenID
+                    ? nil
+                    : MLXArray(Int32(lastToken)).reshaped([1, 1]).asType(.int32)
+                let decoderOutput = decoder(currentToken, state: decoderState)
+                prediction = (
+                    joint.pred(decoderOutput.0.asType(frame.dtype)),
+                    (
+                        hidden: decoderOutput.1.hidden?.asType(frame.dtype),
+                        cell: decoderOutput.1.cell?.asType(frame.dtype)
+                    )
+                )
+                cached = prediction
+            }
 
-            let decoderOutput = decoder(currentToken, state: decoderState)
-            let pred = decoderOutput.0.asType(frame.dtype)
-            let proposedState: NemoLSTMState = (
-                hidden: decoderOutput.1.hidden?.asType(frame.dtype),
-                cell: decoderOutput.1.cell?.asType(frame.dtype)
-            )
-
-            let jointOutput = joint(frame, pred)
-            eval(jointOutput)
+            let jointOutput = joint.combine(joint.enc(frame), prediction.predProjected)
             let token = jointOutput.argMax(axis: -1).item(Int.self)
             let step = NemoDecodingLogic.rnntStep(
                 predictedToken: token,
@@ -236,7 +265,8 @@ public final class NemotronASRModel: Module, STTGenerationModel {
 
             if step.emittedToken {
                 lastToken = token
-                decoderState = proposedState
+                decoderState = prediction.proposedState
+                cached = nil
                 if !NemotronASRTokenizer.isSpecialToken(token, vocabulary: vocabulary) {
                     results.append(
                         NemoAlignedToken(
@@ -260,29 +290,50 @@ public final class NemotronASRModel: Module, STTGenerationModel {
         return aligned
     }
 
+    /// Buffered context from `default_att_context_size` ([left, chunk, right]).
+    var defaultBufferedContext: NemotronASRBufferedContext {
+        let c = defaultAttContextSize
+        return NemotronASRBufferedContext(uncheckedLeft: c[0], chunk: c[1], right: c[2])
+    }
+
     func applyPrompt(_ encoded: MLXArray, language: String? = nil) -> MLXArray {
+        guard promptKernel != nil else { return encoded }
+        let oneHot = promptOneHot(
+            batch: encoded.shape[0], time: encoded.shape[1],
+            dtype: encoded.dtype, promptIndex: resolvePromptIndex(language)
+        )
+        return applyPrompt(encoded, oneHot: oneHot)
+    }
+
+    /// `applyPrompt` with a precomputed `promptOneHot` of matching shape and dtype,
+    /// so a stream can reuse it across chunks.
+    func applyPrompt(_ encoded: MLXArray, oneHot: MLXArray) -> MLXArray {
         guard let promptKernel else { return encoded }
-        let promptIndex = resolvePromptIndex(language)
-        let batch = encoded.shape[0]
-        let time = encoded.shape[1]
-        let promptIDs = MLXArray(Array(repeating: Int32(promptIndex), count: batch * time))
-            .reshaped([batch, time])
-            .expandedDimensions(axis: 2)
-        let promptRange = MLX.arange(numPrompts, dtype: .int32).reshaped([1, 1, numPrompts])
-        let oneHot = MLX.where(promptRange .== promptIDs, MLXArray(Float(1)), MLXArray(Float(0))).asType(encoded.dtype)
         let conditioned = MLX.concatenated([encoded, oneHot], axis: 2)
         return promptKernel(conditioned)
     }
 
+    func promptOneHot(batch: Int, time: Int, dtype: DType, promptIndex: Int) -> MLXArray {
+        let promptIDs = MLXArray(Array(repeating: Int32(promptIndex), count: batch * time))
+            .reshaped([batch, time])
+            .expandedDimensions(axis: 2)
+        let promptRange = MLX.arange(numPrompts, dtype: .int32).reshaped([1, 1, numPrompts])
+        return MLX.where(promptRange .== promptIDs, MLXArray(Float(1)), MLXArray(Float(0))).asType(dtype)
+    }
+
+    /// An exact key, else a bare code that matches exactly one locale key ("de" ->
+    /// "de-DE"), else the default language's prompt.
     func resolvePromptIndex(_ language: String?) -> Int {
         let resolvedLanguage = language ?? defaultLanguage
         if let index = promptDictionary[resolvedLanguage] {
             return index
         }
-        if let index = promptDictionary[defaultLanguage] {
+        let prefix = resolvedLanguage.lowercased() + "-"
+        let matches = promptDictionary.keys.filter { $0.lowercased().hasPrefix(prefix) }
+        if matches.count == 1, let index = promptDictionary[matches[0]] {
             return index
         }
-        return 0
+        return promptDictionary[defaultLanguage] ?? 0
     }
 
     private func normalizeAudioToMono(_ audio: MLXArray) -> MLXArray {
