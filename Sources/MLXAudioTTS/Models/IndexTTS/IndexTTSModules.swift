@@ -1,24 +1,30 @@
 import Foundation
 @preconcurrency import MLX
 import MLXFast
-@preconcurrency import MLXLMCommon
+@preconcurrency import MLXAudioCore
 import MLXNN
 
-/// Prepared tensors owned by the caller, transferred from the preparation step.
-public struct IndexTTSPreparedEmbedding {
-    public let embeddings: MLXArray
+/// Fully evaluated, immutable embeddings from the preparation step.
+public struct IndexTTSPreparedEmbedding: Sendable {
+    public let embeddings: MaterializedArray
     public let textTokenCount: Int
     public let conditioningTokenCount: Int
+
+    init(embeddings: MLXArray, textTokenCount: Int, conditioningTokenCount: Int) {
+        self.embeddings = embeddings.materialized()
+        self.textTokenCount = textTokenCount
+        self.conditioningTokenCount = conditioningTokenCount
+    }
 }
 
-/// Generated tensors owned by the caller, transferred from the generation step.
-public struct IndexTTSMelGeneration {
+/// Generated tokens and fully evaluated, immutable latent states.
+public struct IndexTTSMelGeneration: Sendable {
     public let tokenIDs: [Int]
-    public let latentStates: MLXArray
+    public let latentStates: MaterializedArray
 
-    init(tokenIDs: [Int], latentStates: sending MLXArray) {
+    init(tokenIDs: [Int], latentStates: MLXArray) {
         self.tokenIDs = tokenIDs
-        self.latentStates = latentStates
+        self.latentStates = latentStates.materialized()
     }
 }
 
@@ -683,7 +689,7 @@ public final class IndexTTSCore: Module {
     public func prepareInputEmbedding(
         textTokenIDs rawTextTokenIDs: [Int],
         conditioningLatents: MLXArray
-    ) throws -> sending IndexTTSPreparedEmbedding {
+    ) throws -> IndexTTSPreparedEmbedding {
         let gptConfig = config.gpt
         guard conditioningLatents.ndim == 3, conditioningLatents.dim(2) == gptConfig.modelDim else {
             throw IndexTTSError.invalidInput(
@@ -695,17 +701,20 @@ public final class IndexTTSCore: Module {
         }
 
         let textTokenIDs = rawTextTokenIDs.map { min(max($0, 0), gptConfig.numberTextTokens) }
-        let tokens = [gptConfig.startTextToken] + textTokenIDs + [gptConfig.stopTextToken, gptConfig.startMelToken]
+        let tokens = [gptConfig.startTextToken] + textTokenIDs + [gptConfig.stopTextToken]
         guard tokens.count <= gptConfig.maxTextTokens + 2 else {
             throw IndexTTSError.invalidInput("Text token count \(tokens.count) exceeds max_text_tokens + 2.")
         }
         let tokenArray = MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count)
         let textEmbeds = textEmbedding(tokenArray) + textPositionEmbedding(sequenceLength: tokens.count)
-        let embeddings = concatenated([conditioningLatents, textEmbeds], axis: 1)
-        eval(embeddings)
+        // The start mel token opens the mel sequence: mel embedding at mel position 0,
+        // as the reference's GPT2InferenceModel embeds it.
+        let startMel = MLXArray([Int32(gptConfig.startMelToken)]).reshaped(1, 1)
+        let startMelEmbed = melEmbedding(startMel) + melPositionEmbedding(sequenceLength: 1)
+        let embeddings = concatenated([conditioningLatents, textEmbeds, startMelEmbed], axis: 1)
         return IndexTTSPreparedEmbedding(
             embeddings: embeddings,
-            textTokenCount: tokens.count,
+            textTokenCount: tokens.count + 1, // + the start mel token
             conditioningTokenCount: conditioningLatents.dim(1)
         )
     }
@@ -713,7 +722,7 @@ public final class IndexTTSCore: Module {
     public func prepareInputEmbedding(
         textTokenIDs: [Int],
         referenceFeatures: MLXArray
-    ) throws -> sending IndexTTSPreparedEmbedding {
+    ) throws -> IndexTTSPreparedEmbedding {
         try prepareInputEmbedding(
             textTokenIDs: textTokenIDs,
             conditioningLatents: getConditioning(referenceFeatures: referenceFeatures)
@@ -732,7 +741,7 @@ public final class IndexTTSCore: Module {
         topP: Float = 1.0,
         topK: Int = 0,
         minP: Float = 0
-    ) throws -> sending IndexTTSMelGeneration {
+    ) throws -> IndexTTSMelGeneration {
         guard maxTokens > 0 else {
             return IndexTTSMelGeneration(
                 tokenIDs: [],
@@ -742,7 +751,7 @@ public final class IndexTTSCore: Module {
 
         let prepared = try prepareInputEmbedding(textTokenIDs: textTokenIDs, conditioningLatents: conditioningLatents)
         let cache = gpt.makeCache()
-        var input = prepared.embeddings
+        var input: MLXArray = prepared.embeddings
         var tokenIDs: [Int] = []
         var latents: [MLXArray] = []
         let sampler = temperature > 0
@@ -762,20 +771,16 @@ public final class IndexTTSCore: Module {
             }
             tokenIDs.append(nextID)
             let nextArray = MLXArray([Int32(nextID)]).reshaped(1, 1)
+            // Mel position k + 2 for the k-th generated token, as in the reference's kv-cache path.
             input = melEmbedding(nextArray) + melPositionEmbedding(
                 sequenceLength: 1,
-                offset: prepared.embeddings.dim(1) + position
+                offset: position + 2
             )
         }
 
         let latentStates = latents.isEmpty
             ? MLXArray.zeros([1, 0, config.gpt.modelDim])
             : concatenated(latents, axis: 1)
-        eval(latentStates)
-        // Concatenation creates the output tensor; the model/cache does not retain
-        // it. Evaluate before transfer so subsequent model work cannot race its
-        // lazy graph. MLX does not express this independence to Swift's checker.
-        nonisolated(unsafe) let outputLatents = latentStates
-        return IndexTTSMelGeneration(tokenIDs: tokenIDs, latentStates: outputLatents)
+        return IndexTTSMelGeneration(tokenIDs: tokenIDs, latentStates: latentStates)
     }
 }

@@ -19,7 +19,6 @@ import Testing
 import MLX
 import MLXNN
 import Metal
-import MLXLMCommon
 import Tokenizers
 import Foundation
 import HuggingFace
@@ -36,7 +35,7 @@ private let metalAvailable: Bool = {
 @testable import MLXAudioTTS
 @testable import MLXAudioCodecs
 
-private func loadTTSNetworkFixture(sampleRate: Int, maxSamples: Int) throws -> MLXArray {
+private func loadTTSNetworkFixture(sampleRate: Int, maxSamples: Int) throws -> MaterializedArray {
     let audioURL = Bundle.module.url(
         forResource: "intention",
         withExtension: "wav",
@@ -44,7 +43,7 @@ private func loadTTSNetworkFixture(sampleRate: Int, maxSamples: Int) throws -> M
     )!
     let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: sampleRate)
     let sampleCount = min(audio.shape[0], maxSamples)
-    return audio[0..<sampleCount]
+    return audio[0..<sampleCount].materialized()
 }
 
 private func writeTestFile(_ url: URL, contents: String) throws {
@@ -569,7 +568,13 @@ private func makeTinyQwenTokenizerDirectory() throws -> URL {
         { "id": 2, "content": "<eos>", "special": true },
         { "id": 3, "content": "<unk>", "special": true },
         { "id": 4, "content": "<|im_start|>", "special": true },
-        { "id": 5, "content": "<|im_end|>", "special": true }
+        { "id": 5, "content": "<|im_end|>", "special": true },
+        { "id": 6, "content": "assistant", "special": false },
+        { "id": 7, "content": "user", "special": false },
+        { "id": 8, "content": "one", "special": false },
+        { "id": 9, "content": "two", "special": false },
+        { "id": 10, "content": "three", "special": false },
+        { "id": 18, "content": "\\n", "special": false }
       ],
       "model": {
         "type": "BPE",
@@ -591,7 +596,8 @@ private func makeTinyQwenTokenizerDirectory() throws -> URL {
           "voice": 14,
           "prompt": 15,
           "sample": 16,
-          "english": 17
+          "english": 17,
+          "\\n": 18
         },
         "merges": [],
         "continuing_subword_prefix": "",
@@ -616,9 +622,11 @@ private func makeTinyQwen3TTSModel(
     ttsModelType: String,
     includeSpeechEncoder: Bool,
     speakerIDEntries: String = "",
-    dialectEntries: String = ""
+    dialectEntries: String = "",
+    speakerEncoderConfig: String = ""
 ) async throws -> (model: Qwen3TTSModel, tokenizerDirectory: URL) {
     let tokenizerDirectory = try makeTinyQwenTokenizerDirectory()
+    let speakerEncoderJSON = speakerEncoderConfig.isEmpty ? "" : #""speaker_encoder_config": "# + speakerEncoderConfig + ","
     let encoderConfigJSON = includeSpeechEncoder ? #""encoder_config": {},"# : ""
     let spkIdJSON = speakerIDEntries.isEmpty ? "" : #""spk_id": {"# + speakerIDEntries + "},"
     let spkDialectJSON = dialectEntries.isEmpty ? "" : #""spk_is_dialect": {"# + dialectEntries + "},"
@@ -634,6 +642,7 @@ private func makeTinyQwen3TTSModel(
       "tts_bos_token_id": 22,
       "tts_eos_token_id": 23,
       "sample_rate": 24000,
+      \(speakerEncoderJSON)
       "talker_config": {
         "vocab_size": 3072,
         "hidden_size": 16,
@@ -687,7 +696,7 @@ private func makeTinyQwen3TTSModel(
 }
 
 private func collectQwen3TTSStream(
-    _ stream: sending AsyncThrowingStream<AudioGeneration, Error>
+    _ stream: AsyncThrowingStream<AudioGeneration, Error>
 ) async throws -> sending (tokenCount: Int, infoCount: Int, lastAudio: MLXArray?) {
     var tokenCount = 0
     var infoCount = 0
@@ -835,22 +844,22 @@ private final class ProxyCancellationProbeModel: SpeechGenerationModel, @uncheck
     func generate(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) async throws -> sending MLXArray {
-        MLXArray.zeros([0], dtype: .float32)
+    ) async throws -> MaterializedArray {
+        MLXArray.zeros([0], dtype: .float32).materialized()
     }
 
     func generateStream(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) -> sending AsyncThrowingStream<AudioGeneration, Error> {
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         let (stream, continuation) = AsyncThrowingStream<AudioGeneration, Error>.makeStream()
         let task = Task {
             do {
@@ -875,12 +884,12 @@ private final class ProxyCancellationProbeModel: SpeechGenerationModel, @uncheck
     func generateStream(
         text: String,
         voice: String?,
-        refAudio: sending MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters,
         streamingInterval: Double
-    ) -> sending AsyncThrowingStream<AudioGeneration, Error> {
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
         generateStream(
             text: text,
             voice: voice,
@@ -920,6 +929,129 @@ private final class CountingFishAE: EchoTTSAudioCodec, @unchecked Sendable {
 @Suite("Qwen3TTS")
 struct Qwen3TTSTests {
 
+    @Test(arguments: ["custom_voice", "voice_design"])
+    func generationPrefillsAllTextBeforeAudio(modelType: String) async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: modelType,
+            includeSpeechEncoder: false,
+            speakerIDEntries: #""ryan": 100"#,
+            dialectEntries: #""ryan": false"#
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let model = fixture.model
+        let tokenizer = try #require(model.tokenizer)
+        // Project the reference token table in a batch, as the production path
+        // does, to avoid Metal GEMM/GEMV rounding differences for single tokens.
+        let textEmbeddings = model.talker.textProjection(model.talker.getTextEmbeddings()(
+            MLXArray(0 ..< 64).reshaped(1, -1)))
+        let speaker: String? = modelType == "custom_voice" ? "ryan" : nil
+        let longTextIDs = Array(repeating: [8, 9, 10], count: 20).flatMap { $0 }
+        let cases: [(text: String, ids: [Int], language: String, instruct: String?)] = [
+            ("one", [8], "auto", nil),
+            (Array(repeating: "one two three", count: 20).joined(separator: " "),
+             longTextIDs, "English", "one two")
+        ]
+
+        for testCase in cases {
+            // Keep the fixture faithful to Qwen's three-token role and five-token suffix.
+            let chatText = "<|im_start|>assistant\n\(testCase.text)<|im_end|>\n<|im_start|>assistant\n"
+            try #require(tokenizer.encode(text: chatText) == [4, 6, 18] + testCase.ids + [5, 18, 4, 6, 18])
+
+            let (prefill, trailingText, textPad) = model.prepareGenerationInputs(
+                text: testCase.text,
+                language: testCase.language,
+                instruct: testCase.instruct,
+                speaker: speaker
+            )
+
+            // Describe the reference layout as text/codec token pairs, independently
+            // of the production slicing, concatenation, and broadcasting operations.
+            var tokenPairs: [(text: Int, codec: Int?)] = []
+            if testCase.instruct != nil {
+                tokenPairs += [4, 7, 18, 8, 9, 5, 18].map { ($0, nil) }
+            }
+            tokenPairs += [4, 6, 18].map { ($0, nil) }
+            var codecPrefix = testCase.language == "auto"
+                ? [3052, 3053, 3054]
+                : [3051, 3053, 3057, 3054]
+            if speaker != nil {
+                codecPrefix.append(100)
+            }
+            tokenPairs += codecPrefix.map { (21, $0) } // tts_pad + codec prefix
+            tokenPairs.append((22, 3055)) // tts_bos + codec_pad
+            tokenPairs += (testCase.ids + [23]).map { ($0, 3055) } // text/EOS + codec_pad
+            tokenPairs.append((21, 3056)) // tts_pad + codec_bos
+
+            func textEmbedding(_ token: Int) -> MLXArray {
+                textEmbeddings[0..., token ..< (token + 1), 0...]
+            }
+            let expectedFrames = tokenPairs.map { pair in
+                let text = textEmbedding(pair.text)
+                guard let codec = pair.codec else { return text }
+                return text + model.talker.getInputEmbeddings()(
+                    MLXArray([Int32(codec)]).reshaped(1, 1))
+            }
+            let expectedPrefill = concatenated(expectedFrames, axis: 1)
+            let expectedPad = textEmbedding(21)
+
+            try #require(prefill.shape == [1, tokenPairs.count, 16])
+            #expect(allClose(prefill, expectedPrefill, atol: 1e-5).item(Bool.self))
+            try #require(trailingText.shape == [1, 1, 16])
+            #expect(allClose(trailingText, expectedPad, atol: 1e-5).item(Bool.self))
+            #expect(allClose(textPad, expectedPad, atol: 1e-5).item(Bool.self))
+        }
+    }
+
+    @Test func baseModelUsesReferenceAudioSpeakerEmbeddingWithoutTranscript() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "base",
+            includeSpeechEncoder: false,
+            speakerEncoderConfig: """
+            {"enc_dim": 16, "enc_channels": [16, 16, 16, 16, 48], "enc_attention_channels": 8,
+             "enc_res2net_scale": 2, "enc_se_channels": 8}
+            """
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let model = fixture.model
+        let refAudio = MLXArray((0 ..< 6000).map { i in 0.5 * sin(2 * Float.pi * 440.0 * Float(i) / 24000.0) })
+        let textEmbeddings = model.talker.textProjection(model.talker.getTextEmbeddings()(
+            MLXArray(0 ..< 64).reshaped(1, -1)))
+
+        let (plain, _, _) = model.prepareGenerationInputs(text: "one", language: "auto", instruct: nil)
+        let (prefill, _, _) = model.prepareGenerationInputs(
+            text: "one", language: "auto", instruct: nil, refAudio: refAudio)
+        let embedding = try #require(model.extractSpeakerEmbedding(refAudio))
+
+        try #require(prefill.shape == [1, plain.dim(1) + 1, 16])
+        let expectedSlot = textEmbeddings[0..., 21 ..< 22, 0...] + embedding.reshaped(1, 1, -1)
+        #expect(allClose(prefill[0..., 6 ..< 7, 0...], expectedSlot, atol: 1e-5).item(Bool.self))
+        #expect(allClose(prefill[0..., 7..., 0...], plain[0..., 6..., 0...], atol: 1e-5).item(Bool.self))
+    }
+
+    @Test func speakerEncoderMelMatchesReference() {
+        let samples: [Float] = (0 ..< 6000).map { i in
+            let phase = 2 * Double.pi * Double(i) / 24000.0
+            let value: Double = 0.5 * sin(440.0 * phase) + 0.25 * sin(3000.0 * phase)
+            return Float(value)
+        }
+        let signal = MLXArray(samples)
+        let mel = speakerEncoderMelSpectrogram(signal, sampleRate: 24000)
+        #expect(mel.shape == [23, 128])
+
+        let reference: [Int: [Float]] = [
+            0: [-1.092172, 1.015472, -3.563627, 0.260005],
+            11: [-9.130633, 1.482101, -11.512925, 0.213109],
+            22: [-1.559293, 1.320042, -4.581027, 0.291832],
+        ]
+        let values = mel.asArray(Float.self)
+        for (frame, expected) in reference {
+            for (bin, value) in zip([0, 16, 64, 77], expected) {
+                let actual = values[frame * 128 + bin]
+                #expect(abs(actual - value) < 2e-3, "frame \(frame) bin \(bin): \(actual)")
+            }
+        }
+    }
+
     @Test func interleavedMropeHandlesTransposedFrequencies() {
         // Run with TEST_RUNNER_MTL_DEBUG_LAYER=1 to catch the scalar-gather regression.
         let rotary = TalkerRotaryEmbedding(dim: 12, mropeSection: [2, 2, 2])
@@ -953,6 +1085,160 @@ struct Qwen3TTSTests {
 
         #expect(ObjectIdentifier(first) != ObjectIdentifier(next))
         #expect(first.asArray(Float.self) == originalSamples)
+    }
+
+    @Test func streamingDecodeMatchesFullDecodeAcrossChunks() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design", includeSpeechEncoder: false)
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let decoder = try #require(fixture.model.speechTokenizer).decoder
+        let biases = decoder.parameters().flattened()
+            .filter { $0.0.hasSuffix(".bias") }
+            .map { ($0.0, MLXArray.ones($0.1.shape) * 0.01) }
+        decoder.update(parameters: ModuleParameters.unflattened(biases))
+        let codes = MLXRandom.randInt(low: 0, high: 16, [1, 2, 6], key: MLXRandom.key(0)).asType(.int32)
+
+        let full = decoder(codes)
+        decoder.resetStreamingState()
+        let streamed = concatenated(
+            stride(from: 0, to: 6, by: 2).map { decoder.streamingStep(codes[0..., 0..., $0 ..< ($0 + 2)]) },
+            axis: -1)
+        decoder.resetStreamingState()
+
+        #expect(streamed.shape == full.shape)
+        #expect(abs(full).max().item(Float.self) < 1)
+        #expect(abs(streamed - full).max().item(Float.self) < 1e-4)
+    }
+
+    @Test func primedStreamingDecodeMatchesDecodingAfterTheReferenceTail() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design", includeSpeechEncoder: false)
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let decoder = try #require(fixture.model.speechTokenizer).decoder
+        let biases = decoder.parameters().flattened()
+            .filter { $0.0.hasSuffix(".bias") }
+            .map { ($0.0, MLXArray.ones($0.1.shape) * 0.01) }
+        decoder.update(parameters: ModuleParameters.unflattened(biases))
+        let reference = MLXRandom.randInt(low: 0, high: 16, [1, 2, 30], key: MLXRandom.key(1)).asType(.int32)
+        let generated = MLXRandom.randInt(low: 0, high: 16, [1, 2, 6], key: MLXRandom.key(2)).asType(.int32)
+
+        // Non-streaming ICL decodes the reference and the generated codes together, then trims the reference.
+        let tail = reference[0..., 0..., 5...]
+        let joint = decoder(concatenated([tail, generated], axis: -1))
+        let samplesPerCode = joint.dim(-1) / 31
+        let expected = joint[0..., 0..., (25 * samplesPerCode)...]
+
+        decoder.resetStreamingState()
+        let unprimed = concatenated(
+            stride(from: 0, to: 6, by: 2).map { decoder.streamingStep(generated[0..., 0..., $0 ..< ($0 + 2)]) },
+            axis: -1)
+        decoder.resetStreamingState()
+        decoder.primeStreamingState(referenceCodes: reference)
+        let primed = concatenated(
+            stride(from: 0, to: 6, by: 2).map { decoder.streamingStep(generated[0..., 0..., $0 ..< ($0 + 2)]) },
+            axis: -1)
+        decoder.resetStreamingState()
+
+        #expect(primed.shape == expected.shape)
+        #expect(abs(primed - expected).max().item(Float.self) < 1e-4)
+        #expect(abs(unprimed - expected).max().item(Float.self) > 1e-3)
+    }
+
+    @Test func decodeKeepsFramesWhoseFirstCodebookIdIsZero() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design", includeSpeechEncoder: false)
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let speechTokenizer = try #require(fixture.model.speechTokenizer)
+        for dtype in [DType.int32, .uint32] {
+            let codes = MLXArray([3, 1, 0, 5, 7, 2, 0, 0, 2, 4] as [Int32])
+                .asType(dtype).reshaped(1, 5, 2)
+
+            let (_, lengths) = speechTokenizer.decode(codes)
+
+            #expect(lengths.asArray(Int32.self) == [Int32(5 * speechTokenizer.decodeUpsampleRate)])
+        }
+    }
+
+    @Test func decodeExcludesNegativeRightPaddingAndDecodesItAsZero() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design", includeSpeechEncoder: false)
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let speechTokenizer = try #require(fixture.model.speechTokenizer)
+        let codebooks = speechTokenizer.decoder.parameters().flattened()
+            .filter { $0.0.hasSuffix("embedding_sum") }
+            .map { ($0.0, MLXRandom.normal($0.1.shape, key: MLXRandom.key(0))) }
+        speechTokenizer.decoder.update(parameters: ModuleParameters.unflattened(codebooks))
+        let padded = MLXArray([3, 1, 0, 2, -1, -1, -1, -1] as [Int32]).reshaped(1, 4, 2)
+        let zeroPadded = MLXArray([3, 1, 0, 2, 0, 0, 0, 0] as [Int32]).reshaped(1, 4, 2)
+
+        let (wav, lengths) = speechTokenizer.decode(padded)
+        let (zeroWav, _) = speechTokenizer.decode(zeroPadded)
+
+        #expect(lengths.asArray(Int32.self) == [Int32(2 * speechTokenizer.decodeUpsampleRate)])
+        #expect(wav.shape == zeroWav.shape)
+        #expect(abs(wav - zeroWav).max().item(Float.self) == 0)
+    }
+
+    @Test func decodeChunkKeepsFramesWhoseFirstCodebookIdIsZero() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design", includeSpeechEncoder: false)
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let speechTokenizer = try #require(fixture.model.speechTokenizer)
+        for dtype in [DType.int32, .uint32] {
+            let codes = MLXArray([3, 1, 0, 5, 7, 2, 0, 0] as [Int32])
+                .asType(dtype).reshaped(1, 4, 2)
+
+            let audio = fixture.model.decodeChunk(codes)
+
+            #expect(audio.dim(0) == 4 * speechTokenizer.decodeUpsampleRate)
+        }
+    }
+
+    @Test func decoderTransformerAttendsWithinSlidingWindow() throws {
+        MLXRandom.seed(0)
+        let json = """
+            {"latent_dim": 8, "hidden_size": 16, "intermediate_size": 32, "head_dim": 4,
+             "num_attention_heads": 4, "num_key_value_heads": 4, "num_hidden_layers": 2,
+             "layer_scale_initial_scale": 1.0, "sliding_window": 16}
+            """
+        let config = try JSONDecoder().decode(Qwen3TTSTokenizerDecoderConfig.self, from: Data(json.utf8))
+        let transformer = DecoderTransformer(config: config)
+        let x = MLXRandom.normal([1, 100, 8], key: MLXRandom.key(0))
+
+        let query = MLXArray(Int32(0) ..< 100).reshaped(-1, 1)
+        let key = MLXArray(Int32(0) ..< 100).reshaped(1, -1)
+        let allowed = (key .<= query) .&& (key .> query - 16)
+        let reference = transformer(x, mask: which(allowed, Float(0), -Float.infinity))
+
+        let cache = transformer.makeCache()
+        var chunks = [MLXArray]()
+        var start = 0
+        for size in [25, 1, 1, 10, 25, 1, 30, 7] {
+            chunks.append(transformer(x[0..., start ..< (start + size)], cache: cache))
+            start += size
+        }
+
+        #expect(abs(transformer(x) - reference).max().item(Float.self) < 1e-5)
+        // Chunked matmuls can use different TF32 kernels on M5 and later,
+        // so allow their rounding differences from full-sequence execution.
+        #expect(abs(concatenated(chunks, axis: 1) - reference).max().item(Float.self) < 5e-3)
+    }
+
+    @Test func speechEncoderTransformerUsesRotateHalfRoPE() throws {
+        let json = """
+            {"hidden_size": 16, "num_attention_heads": 2, "num_key_value_heads": 2, "num_hidden_layers": 1,
+             "intermediate_size": 32, "num_filters": 4, "codebook_dim": 8, "codebook_size": 16,
+             "num_quantizers": 2, "rope_theta": 10000}
+            """
+        let config = try JSONDecoder().decode(Qwen3TTSTokenizerEncoderConfig.self, from: Data(json.utf8))
+        let encoder = Qwen3TTSSpeechTokenizerEncoder(config: config, validNumQuantizers: 2)
+        let rope = try #require(encoder.encoderTransformer.transformer.layers[0].self_attn.rope)
+        let x = MLXRandom.normal([1, 2, 12, 8], key: MLXRandom.key(0))
+
+        // The checkpoint's q/k projections are in Hugging Face layout, which pairs dimension i
+        // with i + headDim / 2 (MLX traditional: false), not with i + 1.
+        let rotateHalf = RoPE(dimensions: 8, traditional: false, base: 10_000)(x)
+        #expect(abs(rope(x) - rotateHalf).max().item(Float.self) < 1e-5)
     }
 
     @Test func customVoicePromptSplitsSpeakerAndInstruction() {
@@ -991,6 +1277,35 @@ struct Qwen3TTSTests {
         #expect(conditioning.referenceTextTokenIDs.dim(1) > 0)
         #expect(conditioning.resolvedLanguage == "english")
         #expect(conditioning.codecLanguageID == 3057)
+    }
+
+    @Test func iclPromptKeepsTalkerDtypeWithFloat32SpeakerEmbedding() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "voice_design",
+            includeSpeechEncoder: true
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let talker = fixture.model.talker
+        let bf16 = talker.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }
+        talker.update(parameters: ModuleParameters.unflattened(bf16))
+
+        let refAudio = try loadTTSNetworkFixture(sampleRate: 24_000, maxSamples: 24_000)
+        let prepared = try fixture.model.prepareReferenceConditioning(
+            refAudio: refAudio,
+            refText: "one two three four five",
+            language: "English"
+        )
+        // The speaker encoder returns float32 embeddings.
+        let conditioning = Qwen3TTSModel.Qwen3TTSReferenceConditioning(
+            speakerEmbedding: MLXArray.ones([1, talker.getInputEmbeddings().weight.dim(-1)], dtype: .float32),
+            referenceSpeechCodes: prepared.referenceSpeechCodes,
+            referenceTextTokenIDs: prepared.referenceTextTokenIDs,
+            resolvedLanguage: prepared.resolvedLanguage,
+            codecLanguageID: prepared.codecLanguageID
+        )
+
+        let inputs = try fixture.model.prepareICLGenerationInputs(text: "one two", conditioning: conditioning)
+        #expect(inputs.0.dtype == .bfloat16)
     }
 
     @Test func generateFromPreparedConditioningSupportsDirectAndStreamingCalls() async throws {
@@ -1056,7 +1371,7 @@ struct Qwen3TTSTests {
         let rawAudio = try await fixture.model.generate(
             text: "target voice prompt one two three four five",
             voice: nil,
-            refAudio: MLXArray(refSamples),
+            refAudio: (MLXArray(refSamples)).materialized(),
             refText: "one two three four five one two three four five",
             language: "English",
             generationParameters: parameters
@@ -1069,7 +1384,7 @@ struct Qwen3TTSTests {
             fixture.model.generateStream(
                 text: "target voice prompt one two three four five",
                 voice: nil,
-                refAudio: MLXArray(refSamples),
+                refAudio: (MLXArray(refSamples)).materialized(),
                 refText: "one two three four five one two three four five",
                 language: "English",
                 generationParameters: parameters,
@@ -1169,6 +1484,81 @@ struct SopranoTextCleaningTests {
         #expect(cleaned3.contains("second"), "Should expand 2nd to second")
 
         print("\u{001B}[32mText cleaning tests passed!\u{001B}[0m")
+    }
+
+    @Test func ordinalsReadAsOrdinals() {
+        #expect(cleanTextForSoprano("July 4th") == "july fourth")
+        #expect(cleanTextForSoprano("the 20th century") == "the twentieth century")
+        #expect(cleanTextForSoprano("101st") == "one hundred first")
+        #expect(cleanTextForSoprano("112th") == "one hundred twelfth")
+        #expect(cleanTextForSoprano("100th") == "one hundredth")
+        #expect(cleanTextForSoprano("10K") == "ten thousand")
+        #expect(cleanTextForSoprano("25M") == "twenty five million")
+    }
+
+    @Test func dashesAndCurlyQuotesBecomeASCII() {
+        #expect(cleanTextForSoprano("Wait\u{2014}what?") == "wait - what?")
+        #expect(cleanTextForSoprano("I don\u{2019}t know.") == "i don't know.")
+        #expect(cleanTextForSoprano("It\u{2018}s pages 10\u{2013}20.") == "it's pages ten-twenty.")
+        #expect(cleanTextForSoprano("He said \u{201C}hi\u{201D}.") == "he said hi.")
+    }
+
+    @Test func accentedLettersKeepTheirBaseLetter() {
+        #expect(cleanTextForSoprano("We met at the caf\u{00E9} on the corner.") == "we met at the cafe on the corner.")
+        #expect(cleanTextForSoprano("A na\u{00EF}ve plan") == "a naive plan")
+        #expect(cleanTextForSoprano("Jos\u{00E9} ordered cr\u{00E8}me br\u{00FB}l\u{00E9}e.") == "jose ordered creme brulee.")
+    }
+
+    @Test func decimalNumbersReadWithPoint() {
+        #expect(cleanTextForSoprano("It is 3.14 approx.") == "it is three point fourteen approx.")
+        #expect(cleanTextForSoprano("I have 2.5 liters") == "i have two point five liters")
+        #expect(cleanTextForSoprano("version 2.0") == "version two point zero")
+        #expect(cleanTextForSoprano("It costs $3.50 today.") == "it costs three dollars, fifty cents today.")
+        #expect(cleanTextForSoprano("I have 5 cats") == "i have five cats")
+    }
+
+    @Test func comparisonOperatorsReadAsWholeOperators() {
+        #expect(cleanTextForSoprano("x <= 5") == "x less than or equal to five")
+        #expect(cleanTextForSoprano("y>=10.") == "y greater than or equal to ten.")
+        #expect(cleanTextForSoprano("a < b") == "a less than b")
+        #expect(cleanTextForSoprano("1 = 1") == "one equals one")
+    }
+
+    @Test func timesAreSpoken() {
+        #expect(cleanTextForSoprano("Meet at 3:30 tomorrow.") == "meet at three thirty tomorrow.")
+        #expect(cleanTextForSoprano("At 9:05 we eat.") == "at nine oh five we eat.")
+        #expect(cleanTextForSoprano("At 3:00 we eat.") == "at three o'clock we eat.")
+        #expect(cleanTextForSoprano("It is 14:00 now.") == "it is fourteen hundred now.")
+        #expect(cleanTextForSoprano("It took 1:05:09 total.") == "it took one oh five oh nine total.")
+    }
+
+    @Test func phoneNumbersAreReadDigitByDigit() {
+        #expect(
+            cleanTextForSoprano("Call 555-123-4567 now.")
+                == "call five five five, one two three, four five six seven now.")
+        #expect(
+            cleanTextForSoprano("Call (415) 555-0123 today.")
+                == "call four one five, five five five, zero one two three today.")
+        #expect(
+            cleanTextForSoprano("Fax 555.123.4567.") == "fax five five five, one two three, four five six seven.")
+        // Digits inside a longer number are not a phone number.
+        #expect(
+            cleanTextForSoprano("Order 12345 678 9012 shipped.")
+                == "order twelve thousand three hundred forty five six hundred seventy eight nine thousand twelve shipped.")
+    }
+
+    @Test func fractionalSecondsAreSpoken() {
+        let cases = [
+            "1:00:00.5": "one oh oh zero point five",
+            "1:05:00.5": "one oh five zero point five",
+            "00:00:00.5": "zero oh oh zero point five",
+            "1:05:01.5": "one oh five oh one point five",
+            "1:05:10.5": "one oh five ten point five",
+            "1:05:00": "one oh five",
+        ]
+        for (timestamp, expected) in cases {
+            #expect(cleanTextForSoprano("It took \(timestamp) total.") == "it took \(expected) total.")
+        }
     }
 }
 
@@ -1968,6 +2358,30 @@ struct BreezeTTSTests {
         #expect(!values[4])
     }
 
+    @Test func textAttentionUsesPerLayerRopeParameters() throws {
+        let config = try JSONDecoder().decode(BreezeTextEncoderConfig.self, from: Data("""
+        {
+          "hidden_size": 16,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 1,
+          "head_dim": 8,
+          "layer_types": ["sliding_attention", "full_attention"],
+          "rope_parameters": {
+            "full_attention": {"factor": 8.0, "rope_theta": 1000000, "rope_type": "linear"},
+            "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}
+          }
+        }
+        """.utf8))
+        let x = MLX.sin(MLXArray(0..<96).asType(.float32)).reshaped([1, 2, 6, 8])
+        let sliding = BreezeTTSTextAttention(config: config, layerIndex: 0).rope(x)
+        let full = BreezeTTSTextAttention(config: config, layerIndex: 1).rope(x)
+        let expectedSliding = RoPE(dimensions: 8, traditional: false, base: 10_000, scale: 1)(x)
+        let expectedFull = RoPE(dimensions: 8, traditional: false, base: 1_000_000, scale: 0.125)(x)
+        #expect(allClose(sliding, expectedSliding).item(Bool.self))
+        #expect(allClose(full, expectedFull).item(Bool.self))
+    }
+
     @Test func audioEmbeddingSumsAllCodebooks() {
         let embedding = BreezeAudioEmbedding(
             numCodebooks: 3,
@@ -2035,6 +2449,76 @@ struct BreezeTTSTests {
     }
 }
 
+
+@Suite("Orpheus decode")
+struct OrpheusDecodeTests {
+    @Test func windowedDecodeReturnsEachFrameOnce() {
+        let numFrames = 70
+        let frames = MLXArray((0..<numFrames).map { Int32($0) }).expandedDimensions(axis: 0)
+        let layers = [
+            frames,
+            MLXArray.zeros([1, numFrames * 2], dtype: .int32),
+            MLXArray.zeros([1, numFrames * 4], dtype: .int32),
+        ]
+
+        let audio = llamaDecodeWindowed(layers: layers, samplesPerFrame: 3) { window in
+            repeated(window[0], count: 3, axis: 1).expandedDimensions(axis: -1)
+        }
+
+        let expected = (0..<numFrames).flatMap { Array(repeating: Int32($0), count: 3) }
+        #expect(audio.asArray(Int32.self) == expected)
+    }
+
+    @Test func promptsWithoutAVoiceUseTaraUnlessCloning() {
+        #expect(orpheusVoicePrompts(["One.", "Two."], voice: nil, cloning: false) == ["tara: One.", "tara: Two."])
+        #expect(orpheusVoicePrompts(["One."], voice: "leo", cloning: false) == ["leo: One."])
+        #expect(orpheusVoicePrompts(["One."], voice: nil, cloning: true) == ["One."])
+    }
+
+    @Test func longTextSplitsAtSentenceEnds() {
+        let paragraph = (0..<40)
+            .map { "Sentence number \($0) walks on down the long road home." }
+            .joined(separator: " ")
+
+        let segments = orpheusSplitLongSegment(paragraph)
+
+        #expect(segments.count > 1)
+        #expect(segments.allSatisfy { $0.count <= orpheusSegmentMaxChars && $0.hasSuffix(".") })
+        #expect(segments.joined(separator: " ") == paragraph)
+    }
+
+    @Test func runOfShortSentencesIsSplitBySentenceCount() {
+        let dialogue = Array(repeating: "No. Why not? Because!", count: 9).joined(separator: " ")
+
+        let segments = orpheusSplitLongSegment(dialogue)
+
+        #expect(segments.map { $0.filter { ".!?".contains($0) }.count } == [8, 8, 8, 3])
+        #expect(segments.joined(separator: " ") == dialogue)
+    }
+
+    @Test func sentenceLongerThanASegmentIsSplitAtAComma() {
+        let sentence = Array(repeating: "the road went on over the hills", count: 15).joined(separator: ", ") + "."
+
+        let segments = orpheusSplitLongSegment(sentence)
+
+        #expect(segments.count > 1)
+        #expect(segments.allSatisfy { $0.count <= orpheusSegmentMaxChars })
+        #expect(segments.dropLast().allSatisfy { $0.hasSuffix(",") })
+        #expect(segments.joined(separator: " ") == sentence)
+    }
+
+    @Test(arguments: [
+        (Array(repeating: "word", count: 150).joined(separator: " "), " "),
+        (String(repeating: "a", count: 700), ""),
+    ])
+    func textWithoutSentenceEndsStillFitsTheSegmentSize(text: String, joiner: String) {
+        let segments = orpheusSplitLongSegment(text)
+
+        #expect(segments.count > 1)
+        #expect(segments.allSatisfy { $0.count <= orpheusSegmentMaxChars })
+        #expect(segments.joined(separator: joiner) == text)
+    }
+}
 
 // MARK: - Kokoro TTS Tests
 
@@ -2309,6 +2793,25 @@ struct KokoroTTSTests {
     }
 }
 
+struct KokoroLexiconTests {
+
+    @Test func accentedWordsUseTheirASCIIEntry() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"cafe": "kæfˈA", "naive": "nɑˈiv"}"#.utf8).write(to: dir.appendingPathComponent("us_gold.json"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("us_silver.json"))
+        let lexicon = Lexicon(british: false, directory: dir)
+
+        func phonemes(_ word: String) -> String? {
+            lexicon.transcribe(MToken(text: word, tokenRange: word.startIndex..<word.endIndex, whitespace: ""), ctx: TokenContext()).0
+        }
+        #expect(phonemes("café") == phonemes("cafe"))
+        #expect(phonemes("naïve") == phonemes("naive"))
+        #expect(phonemes("café") != nil)
+    }
+}
+
 // MARK: - Kokoro Multilingual Processor Tests
 
 @Suite("KokoroMultilingualProcessor")
@@ -2333,6 +2836,20 @@ struct KokoroMultilingualProcessorTests {
 
     @Test func languageForVoiceReturnsNilForUnknownPrefix() {
         #expect(KokoroMultilingualProcessor.languageForVoice("xf_unknown") == nil)
+    }
+
+    /// Lexicons come from the cache the processor was given, not HubCache.default.
+    @Test func lexiconIsReadFromTheGivenCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lexiconDir = root.appendingPathComponent("mlx-audio/beshkenadze_kokoro-ipa-lexicons")
+        try FileManager.default.createDirectory(at: lexiconDir, withIntermediateDirectories: true)
+        try "zorblat\tz o ɹ b l a t\n".write(
+            to: lexiconDir.appendingPathComponent("es_lexicon.tsv"), atomically: true, encoding: .utf8)
+
+        let processor = KokoroMultilingualProcessor(cache: HubCache(cacheDirectory: root))
+        try await processor.prepare(for: "es")
+        #expect(try processor.process(text: "zorblat", language: "es") == "zoɹblat")
     }
 
     @Test func processEnglishDelegatesToMisaki() async throws {
@@ -2641,8 +3158,8 @@ struct IndexTTSTests {
             ),
             (
                 "What's this? It's $12,345.",
-                "What is this? It is twelve thousand three hundred forty five dollars",
-                "WHAT IS THIS? IT IS TWELVE THOUSAND THREE HUNDRED FORTY FIVE DOLLARS"
+                "What is this? It is twelve thousand three hundred forty five dollars.",
+                "WHAT IS THIS? IT IS TWELVE THOUSAND THREE HUNDRED FORTY FIVE DOLLARS."
             ),
             (
                 "call 1 2 3 now",
@@ -2680,6 +3197,28 @@ struct IndexTTSTests {
             let normalized = IndexTTSTextNormalizer.normalize(input)
             #expect(normalized == expectedNormalized)
             #expect(IndexTTSTextNormalizer.tokenizeByCJKChar(normalized) == expectedTokenized)
+        }
+    }
+
+    @Test func normalizerReadsDollarsAndCentsSeparately() {
+        let cases = [
+            ("It costs $2.50 today.", "It costs two dollars fifty cents today."),
+            ("Pay $1,299.99 now.", "Pay one thousand two hundred ninety nine dollars ninety nine cents now."),
+            ("It costs $0.99 each.", "It costs ninety nine cents each."),
+            ("It costs $3.5.", "It costs three dollars fifty cents."),
+            ("Only $1 left.", "Only one dollar left."),
+            ("It costs $5.", "It costs five dollars."),
+            ("I have $5 10 apples.", "I have five dollars ten apples."),
+            ("Prices: $5,$10,$20.", "Prices, five dollars,ten dollars,twenty dollars."),
+            ("Pay $5, or $10.", "Pay five dollars, or ten dollars."),
+            (
+                "Prices: $1,000,$2,500.25.",
+                "Prices, one thousand dollars,two thousand five hundred dollars twenty five cents."
+            ),
+        ]
+
+        for (input, expected) in cases {
+            #expect(IndexTTSTextNormalizer.normalize(input) == expected)
         }
     }
 
@@ -2784,6 +3323,45 @@ struct IndexTTSTests {
         let generated = try core.generateMelTokens(textTokenIDs: [1], conditioningLatents: conditioning, maxTokens: 3)
         #expect(generated.tokenIDs == [0, 0, 0])
         #expect(generated.latentStates.shape == [1, 3, config.gpt.modelDim])
+    }
+
+    @Test func melSequenceStartsAtMelPositionZero() throws {
+        let config = IndexTTSConfig.tinyForTests()
+        let core = IndexTTSCore(config: config)
+        let conditioning = MLXRandom.normal([1, config.gpt.conditionNumLatent, config.gpt.modelDim])
+        let prepared = try core.prepareInputEmbedding(textTokenIDs: [1, 2], conditioningLatents: conditioning)
+
+        // The start mel token is the last prompt row: mel embedding at mel position 0.
+        let startMel = MLXArray([Int32(config.gpt.startMelToken)]).reshaped(1, 1)
+        let expected = core.melEmbedding(startMel) + core.melPositionEmbedding(sequenceLength: 1)
+        let last = prepared.embeddings[0..., (prepared.embeddings.dim(1) - 1)..., 0...]
+        #expect(allClose(last, expected).item(Bool.self))
+    }
+
+    @Test func generatedMelTokensUseReferenceMelPositions() throws {
+        // Weights and inputs from fixed keys, not the global seed, so tests running in
+        // parallel can't change which tokens come out.
+        let config = IndexTTSConfig.tinyForTests()
+        let core = IndexTTSCore(config: config)
+        let weights = core.parameters().flattened().enumerated().map { index, entry in
+            (entry.0, MLXRandom.normal(entry.1.shape, scale: 0.02, key: MLXRandom.key(UInt64(index))))
+        }
+        try core.update(parameters: ModuleParameters.unflattened(Dictionary(uniqueKeysWithValues: weights)), verify: .all)
+        let conditioning = MLXRandom.normal(
+            [1, config.gpt.conditionNumLatent, config.gpt.modelDim], key: MLXRandom.key(1000)
+        )
+        let generated = try core.generateMelTokens(textTokenIDs: [1], conditioningLatents: conditioning, maxTokens: 2)
+        try #require(generated.latentStates.dim(1) == 2)
+
+        // Second step by hand: the first generated token sits at mel position 2, as the
+        // reference's get_fixed_embedding(attention_mask length - prompt length) gives.
+        let prepared = try core.prepareInputEmbedding(textTokenIDs: [1], conditioningLatents: conditioning)
+        let cache = core.gpt.makeCache()
+        _ = core.gpt(inputsEmbeds: prepared.embeddings, cache: cache)
+        let first = MLXArray([Int32(generated.tokenIDs[0])]).reshaped(1, 1)
+        let input = core.melEmbedding(first) + core.melPositionEmbedding(sequenceLength: 1, offset: 2)
+        let latent = core.finalNorm(core.gpt(inputsEmbeds: input, cache: cache))
+        #expect(allClose(generated.latentStates[0..., 1..<2, 0...], latent, atol: 1e-5).item(Bool.self))
     }
 
     @Test func bigVGANConditioningUsesPrecomputedSpeakerEmbedding() throws {
@@ -2894,7 +3472,7 @@ struct IndexTTSTests {
         let generated = try await model.generate(
             text: "a",
             voice: nil,
-            refAudio: MLXArray(referenceSamples),
+            refAudio: (MLXArray(referenceSamples)).materialized(),
             refText: nil,
             language: nil,
             generationParameters: GenerateParameters(maxTokens: 2, temperature: 0)
@@ -2905,7 +3483,7 @@ struct IndexTTSTests {
         let stream = model.generateStream(
             text: "a",
             voice: nil,
-            refAudio: MLXArray(referenceSamples),
+            refAudio: (MLXArray(referenceSamples)).materialized(),
             refText: nil,
             language: nil,
             generationParameters: GenerateParameters(maxTokens: 2),
