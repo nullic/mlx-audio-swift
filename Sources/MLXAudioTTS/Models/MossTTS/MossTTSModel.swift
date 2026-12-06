@@ -774,7 +774,7 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
         } else {
             outputs = try delayPatternIDs(inputIDs: inputIDs, generationParameters: generationParameters)
         }
-        return try decodeGeneratedAudio(outputs).audio
+        return try decodeGeneratedAudio(outputs).audio.materialized()
     }
 
     private func delayPatternIDs(
